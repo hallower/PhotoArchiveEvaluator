@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from ..auth.dependencies import require_auth
 from ..config import settings
 from ..nas.dsm import redact_sid
-from ..nas.session import open_dsm_client
+from ..nas.session import get_shared_client
 from ..storage.db import SessionLocal, get_session
 from ..storage.models import Backup, Photo
 
@@ -33,7 +33,9 @@ router = APIRouter(
     dependencies=[Depends(require_auth)],
 )
 
-BACKUP_DIR_ON_NAS = "/photo/.photoarchive/backups"
+# 백업에는 앱 비밀번호 해시와 NAS 접속 정보가 들어 있다 — 공유 사진 폴더(/photo)가 아니라
+# 이 계정만 보는 홈 폴더에 둔다.
+BACKUP_DIR_ON_NAS = "/home/.photoarchive/backups"
 
 
 def _utc_now() -> datetime:
@@ -67,8 +69,11 @@ def _run_backup(backup_id: int) -> None:
 
     try:
         # 1) VACUUM INTO 스냅샷
-        with sqlite3.connect(str(src_db)) as conn:
-            conn.execute(f"VACUUM INTO '{tmp_dump.as_posix()}'")
+        conn = sqlite3.connect(str(src_db))
+        try:
+            conn.execute("VACUUM INTO ?", (tmp_dump.as_posix(),))
+        finally:
+            conn.close()
         size = tmp_dump.stat().st_size
 
         with SessionLocal() as session:
@@ -77,22 +82,14 @@ def _run_backup(backup_id: int) -> None:
         # 2) NAS 업로드 (기본) — DSM 미구성이면 로컬 backups/ 폴더로 fallback
         nas_target: str | None = None
         try:
-            with SessionLocal() as session:
-                client = open_dsm_client(session)
-            try:
-                from ..nas.dsm import DSMClient  # noqa: F401  (타입 의존)
-
-                # 디렉터리 보장
-                _ensure_dsm_dir(client, BACKUP_DIR_ON_NAS)
-                nas_target = f"{BACKUP_DIR_ON_NAS}/photoarchive_{ts}.sqlite"
-                _upload_to_dsm(client, tmp_dump, nas_target)
-            finally:
-                try:
-                    client.logout()
-                finally:
-                    client._client.close()
+            # 공유 클라이언트 — 스캔·썸네일·평가가 함께 쓰므로 여기서 logout/close 하지 않는다.
+            client = get_shared_client()
+            # 디렉터리 보장 (_call이 세션 만료 시 재로그인까지 처리 → 아래 업로드의 sid가 유효)
+            _ensure_dsm_dir(client, BACKUP_DIR_ON_NAS)
+            nas_target = f"{BACKUP_DIR_ON_NAS}/photoarchive_{ts}.sqlite"
+            _upload_to_dsm(client, tmp_dump, nas_target)
         except Exception as exc:  # noqa: BLE001
-            log.warning("NAS upload failed, falling back to local: %s", exc)
+            log.warning("NAS upload failed, falling back to local: %s", redact_sid(str(exc)))
             local_dir = settings.data_dir / "backups"
             local_dir.mkdir(parents=True, exist_ok=True)
             target = local_dir / f"photoarchive_{ts}.sqlite"
@@ -165,7 +162,8 @@ def _upload_to_dsm(client, local_file: Path, dest_full_path: str) -> None:
             files=files,
             timeout=300,
         )
-    resp.raise_for_status()
+    if resp.status_code >= 400:
+        raise RuntimeError(f"DSM upload failed: HTTP {resp.status_code}")
     j = resp.json()
     if not j.get("success"):
         raise RuntimeError(f"DSM upload failed: {j.get('error')}")
