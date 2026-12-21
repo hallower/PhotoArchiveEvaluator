@@ -201,10 +201,15 @@ def _mount_frontend() -> None:
     @app.get("/{full_path:path}", include_in_schema=False)
     def _spa_fallback(full_path: str) -> FileResponse:
         # /api나 /assets는 위에서 먼저 매치되므로 여기 도달하면 SPA 라우트로 간주.
-        candidate = _FRONTEND_DIST / full_path
-        if candidate.is_file():
+        # 인증 없이 열려 있는 경로라 dist 밖(../, 절대경로, 인코딩된 ..)은 절대 내주지 않는다.
+        dist_root = _FRONTEND_DIST.resolve()
+        try:
+            candidate = (dist_root / full_path).resolve()
+        except (OSError, ValueError):
+            candidate = None
+        if candidate is not None and candidate.is_relative_to(dist_root) and candidate.is_file():
             return FileResponse(candidate)
-        return FileResponse(_FRONTEND_DIST / "index.html")
+        return FileResponse(dist_root / "index.html")
 
 
 _mount_frontend()
