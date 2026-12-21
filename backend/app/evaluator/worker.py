@@ -248,50 +248,56 @@ class EvaluatorWorker:
         except Exception as exc:  # noqa: BLE001
             return self._mark_failed(session, job, photo_id, exc)
 
-        # 1) 미학 점수 + 캡션 (AestheticV25 + Florence-2)
-        session.add(
-            Evaluation(
-                photo_id=photo_id,
-                model_id=score_result.model_id,
-                model_version=score_result.model_version,
-                ai_score=score_result.score,
-                raw_score=score_result.raw_score,
-                confidence=score_result.confidence,
-                caption=caption_result.caption,
-                caption_lang=caption_result.lang,
+        # 저장 단계도 실패할 수 있다(DB 잠김 타임아웃, 재임베딩과 같은 사진을 동시에 처리해
+        # 임베딩 유니크 충돌 등). 예외를 그대로 올리면 잡이 서버 재시작 때까지 in_progress로 남는다.
+        try:
+            # 1) 미학 점수 + 캡션 (AestheticV25 + Florence-2)
+            session.add(
+                Evaluation(
+                    photo_id=photo_id,
+                    model_id=score_result.model_id,
+                    model_version=score_result.model_version,
+                    ai_score=score_result.score,
+                    raw_score=score_result.raw_score,
+                    confidence=score_result.confidence,
+                    caption=caption_result.caption,
+                    caption_lang=caption_result.lang,
+                )
             )
-        )
-        # 2) CLIP image embedding (upsert)
-        _upsert_embedding(session, photo_id, image_emb)
-        # 3) prompt 점수 (CLIP cosine)
-        session.add(
-            Evaluation(
-                photo_id=photo_id,
-                model_id=PROMPT_MODEL_ID,
-                model_version=PROMPT_MODEL_VERSION,
-                ai_score=prompt_score,
-                raw_score=sim,
-                raw_response=json.dumps({"prompt": prompt_text}, ensure_ascii=False),
+            # 2) CLIP image embedding (upsert)
+            _upsert_embedding(session, photo_id, image_emb)
+            # 3) prompt 점수 (CLIP cosine)
+            session.add(
+                Evaluation(
+                    photo_id=photo_id,
+                    model_id=PROMPT_MODEL_ID,
+                    model_version=PROMPT_MODEL_VERSION,
+                    ai_score=prompt_score,
+                    raw_score=sim,
+                    raw_response=json.dumps({"prompt": prompt_text}, ensure_ascii=False),
+                )
             )
-        )
-        # 4) documentary 점수 (CLIP cosine, 같은 image embedding 재사용)
-        session.add(
-            Evaluation(
-                photo_id=photo_id,
-                model_id=DOCUMENTARY_MODEL_ID,
-                model_version=DOCUMENTARY_MODEL_VERSION,
-                ai_score=doc_score,
-                raw_score=doc_sim,
-                raw_response=json.dumps({"prompt": doc_prompt_text}, ensure_ascii=False),
+            # 4) documentary 점수 (CLIP cosine, 같은 image embedding 재사용)
+            session.add(
+                Evaluation(
+                    photo_id=photo_id,
+                    model_id=DOCUMENTARY_MODEL_ID,
+                    model_version=DOCUMENTARY_MODEL_VERSION,
+                    ai_score=doc_score,
+                    raw_score=doc_sim,
+                    raw_response=json.dumps({"prompt": doc_prompt_text}, ensure_ascii=False),
+                )
             )
-        )
 
-        # 5) 태그 upsert
-        _upsert_tags(session, photo_id, tag_result.tags)
+            # 5) 태그 upsert
+            _upsert_tags(session, photo_id, tag_result.tags)
 
-        job.state = "done"
-        job.finished_at = _utc_now()
-        session.commit()
+            job.state = "done"
+            job.finished_at = _utc_now()
+            session.commit()
+        except Exception as exc:  # noqa: BLE001
+            session.rollback()
+            return self._mark_failed(session, job, photo_id, exc)
         return True
 
     def _mark_failed(
@@ -348,9 +354,15 @@ def _upsert_tags(session: Session, photo_id: int, tag_items) -> None:
     """tags 사전에 없으면 추가, photo_tags upsert."""
     if not tag_items:
         return
-    # 기존 photo_tags 모두 제거 후 새로 — 단순화
+    # 이 사진의 AI 태그만 지우고 새로. 사용자가 붙인 태그(source='user')는 남긴다.
     session.execute(
-        PhotoTag.__table__.delete().where(PhotoTag.photo_id == photo_id)
+        PhotoTag.__table__.delete().where(
+            PhotoTag.photo_id == photo_id,
+            PhotoTag.tag_id.in_(select(Tag.id).where(Tag.source == "ai")),
+        )
+    )
+    kept = set(
+        session.execute(select(PhotoTag.tag_id).where(PhotoTag.photo_id == photo_id)).scalars()
     )
     for item in tag_items:
         tag_obj = session.execute(select(Tag).where(Tag.name == item.name)).scalar_one_or_none()
@@ -358,6 +370,9 @@ def _upsert_tags(session: Session, photo_id: int, tag_items) -> None:
             tag_obj = Tag(name=item.name, source="ai")
             session.add(tag_obj)
             session.flush()
+        if tag_obj.id in kept:
+            continue  # 사용자가 같은 이름으로 이미 붙인 태그
+        kept.add(tag_obj.id)
         session.add(
             PhotoTag(
                 photo_id=photo_id,
@@ -392,12 +407,24 @@ def _upsert_embedding(session: Session, photo_id: int, emb) -> None:
 
 
 def recover_pending(session: Session) -> int:
-    """시작 시 in_progress → pending 복구 (SPEC §5.2)."""
-    stmt = (
+    """시작 시 in_progress → pending 복구 (SPEC §5.2).
+
+    이미 MAX_ATTEMPTS번 시도한 잡은 failed로 — 프로세스를 죽이는 사진(CUDA OOM, 디코더
+    크래시 등)이 재시작할 때마다 다시 시도되지 않게.
+    """
+    exhausted = session.execute(
+        update(EvalJob)
+        .where(EvalJob.state == "in_progress", EvalJob.attempts >= MAX_ATTEMPTS)
+        .values(
+            state="failed",
+            finished_at=_utc_now(),
+            last_error="interrupted repeatedly (server stopped during evaluation)",
+        )
+    ).rowcount or 0
+    rowcount = session.execute(
         update(EvalJob)
         .where(EvalJob.state == "in_progress")
         .values(state="pending", started_at=None)
-    )
-    rowcount = session.execute(stmt).rowcount or 0
+    ).rowcount or 0
     session.commit()
-    return rowcount
+    return rowcount + exhausted

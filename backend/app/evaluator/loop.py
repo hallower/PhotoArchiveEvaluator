@@ -60,12 +60,8 @@ def start(session_factory: Callable[[], Session]) -> None:
 
 
 def stop() -> None:
+    # NAS 연결은 공유 클라이언트(nas/session.py)라 여기서 닫지 않는다.
     _stop.set()
-    if _worker is not None:
-        try:
-            _worker._close_dsm()
-        except Exception:  # noqa: BLE001
-            pass
     log.info("evaluator loop stopping")
 
 
