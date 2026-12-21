@@ -20,7 +20,7 @@ from io import BytesIO
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -58,6 +58,11 @@ class _CostPreviewIn(BaseModel):
     model: str | None = None
 
 
+# 외부 API로 보낼 때 긴 변 최대 픽셀. Claude는 이보다 크면 서버에서 줄이고(토큰·비용만 늘어남)
+# 이미지당 용량 제한도 있다. 원본(대부분 5MB 초과)을 그대로 보내면 실패하거나 낭비다.
+API_MAX_EDGE = 1568
+
+
 def _read_image(session: Session, pp: PhotoPath) -> bytes:
     if pp.nas_id == "local":
         path = Path(pp.path)
@@ -68,6 +73,55 @@ def _read_image(session: Session, pp: PhotoPath) -> bytes:
         with open_dsm_client(session) as client:
             return client.download(pp.path)
     raise FileNotFoundError(f"unsupported nas_id: {pp.nas_id}")
+
+
+def _load_source(session: Session, photo_id: int) -> bytes:
+    """사진 원본. 경로가 여러 개면 최근에 본 경로부터, 없는 경로는 건너뛴다.
+
+    404(사진·경로 없음) / 410(모든 경로의 원본이 사라짐)을 HTTPException으로 낸다.
+    """
+    if session.get(Photo, photo_id) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "photo not found")
+    paths = session.execute(
+        select(PhotoPath)
+        .where(PhotoPath.photo_id == photo_id)
+        .order_by(PhotoPath.last_seen_at.desc(), PhotoPath.id.desc())
+    ).scalars().all()
+    if not paths:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "photo path not found")
+    for pp in paths:
+        try:
+            return _read_image(session, pp)
+        except FileNotFoundError:
+            continue
+    raise HTTPException(status.HTTP_410_GONE, "source missing")
+
+
+def _api_size(width: int, height: int) -> tuple[int, int]:
+    """API로 보낼 때의 크기 (긴 변 API_MAX_EDGE 이하로 축소, 비율 유지)."""
+    long_edge = max(width, height)
+    if long_edge <= API_MAX_EDGE:
+        return width, height
+    ratio = API_MAX_EDGE / long_edge
+    return max(1, round(width * ratio)), max(1, round(height * ratio))
+
+
+def _prepare_for_api(content: bytes, strip_exif: bool) -> bytes:
+    """외부 API 전송용 JPEG: 방향 보정, 긴 변 API_MAX_EDGE로 축소, 필요하면 메타데이터 제거."""
+    if strip_exif:
+        content = strip_exif_jpeg(content)
+    with Image.open(BytesIO(content)) as img:
+        img = ImageOps.exif_transpose(img)
+        exif = None if strip_exif else img.getexif()
+        img = img.convert("RGB")
+        if max(img.size) > API_MAX_EDGE:
+            img.thumbnail((API_MAX_EDGE, API_MAX_EDGE), Image.LANCZOS)
+        out = BytesIO()
+        kwargs = {"quality": 90}
+        if exif:
+            kwargs["exif"] = exif.tobytes()
+        img.save(out, format="JPEG", **kwargs)
+        return out.getvalue()
 
 
 @router.post("/api/photos/{photo_id}/advanced-review")
@@ -94,22 +148,7 @@ def advanced_review(
             f"{provider} API key not set — Settings → 외부 API 키",
         )
 
-    photo = session.get(Photo, photo_id)
-    if photo is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "photo not found")
-    pp = session.execute(
-        select(PhotoPath).where(PhotoPath.photo_id == photo_id).limit(1)
-    ).scalar_one_or_none()
-    if pp is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "photo path not found")
-
-    try:
-        content = _read_image(session, pp)
-    except FileNotFoundError as exc:
-        raise HTTPException(status.HTTP_410_GONE, "source missing") from exc
-
-    if get_external_strip_exif(session):
-        content = strip_exif_jpeg(content)
+    content = _prepare_for_api(_load_source(session, photo_id), get_external_strip_exif(session))
 
     prompt = (body.prompt or DEFAULT_ADVANCED_PROMPT).strip() or DEFAULT_ADVANCED_PROMPT
 
@@ -207,8 +246,8 @@ def cost_preview(
     if chosen_model not in MODELS:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"unsupported model: {chosen_model}")
 
-    width = photo.width or 1024
-    height = photo.height or 768
+    # 실제로 보내는 크기(축소 후) 기준
+    width, height = _api_size(photo.width or 1024, photo.height or 768)
     # registry로 provider별 어댑터를 받아 estimate_cost만 사용 (네트워크 호출 없음).
     # API key 없이도 estimate_cost가 동작해야 하므로 어댑터를 직접 구성하는 대신
     # provider별 정적 추정 사용.
@@ -372,20 +411,7 @@ def documentary_panel(
             status.HTTP_400_BAD_REQUEST, f"unknown persona(s): {unknown}"
         )
 
-    photo = session.get(Photo, photo_id)
-    if photo is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "photo not found")
-    pp = session.execute(
-        select(PhotoPath).where(PhotoPath.photo_id == photo_id).limit(1)
-    ).scalar_one_or_none()
-    if pp is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "photo path not found")
-    try:
-        content = _read_image(session, pp)
-    except FileNotFoundError as exc:
-        raise HTTPException(status.HTTP_410_GONE, "source missing") from exc
-    if get_external_strip_exif(session):
-        content = strip_exif_jpeg(content)
+    content = _prepare_for_api(_load_source(session, photo_id), get_external_strip_exif(session))
 
     results: list[dict] = []
     for persona_id in requested:
