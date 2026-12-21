@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from ..auth.dependencies import require_auth
 from ..config import settings
+from ..nas.dsm import redact_sid
 from ..nas.session import open_dsm_client
 from ..storage.db import SessionLocal, get_session
 from ..storage.models import Backup, Photo
@@ -113,7 +114,7 @@ def _run_backup(backup_id: int) -> None:
             bkp = session.get(Backup, backup_id)
             if bkp:
                 bkp.state = "failed"
-                bkp.error = str(exc)[:1000]
+                bkp.error = redact_sid(str(exc))[:1000]
                 bkp.finished_at = _utc_now()
                 session.commit()
     finally:

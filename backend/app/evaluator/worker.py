@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from ..ai.base import CaptionModel, ScoreModel, TagModel
 from ..ai.embed import EmbeddingModel, cosine_similarity
-from ..nas.dsm import DSMError
+from ..nas.dsm import DSMError, redact_sid
 from ..nas.session import get_shared_client
 from ..settings_store import get_documentary_prompt, get_eval_prompt
 from ..storage.models import Embedding, EvalJob, Evaluation, PhotoPath, PhotoTag, Tag
@@ -290,7 +290,7 @@ class EvaluatorWorker:
     ) -> bool:
         if with_traceback:
             log.exception("eval failed for photo %d", photo_id)
-        job.last_error = str(exc)[:1000]
+        job.last_error = redact_sid(str(exc))[:1000]
         job.finished_at = _utc_now()
         job.state = "failed" if job.attempts >= MAX_ATTEMPTS else "pending"
         if job.state == "pending":

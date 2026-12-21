@@ -45,11 +45,17 @@ def _setup_logging() -> None:
         logging.StreamHandler(),
         logging.FileHandler(settings.log_dir / "app.log", encoding="utf-8"),
     ]
+    from .nas.dsm import RedactSidFilter
+
+    for h in handlers:
+        h.addFilter(RedactSidFilter())
     logging.basicConfig(
         level=settings.log_level,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         handlers=handlers,
     )
+    # httpx는 요청마다 전체 URL(DSM 세션 ID 포함)을 INFO로 남긴다 — 경고 이상만.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 def _resolve_session_secret() -> str:

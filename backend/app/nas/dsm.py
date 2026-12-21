@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 from collections.abc import Iterator
 from typing import Any
@@ -68,6 +69,29 @@ DSM_ERROR_CODES: dict[int, str] = {
 
 # FileStation: 경로 없음
 _FS_NO_SUCH_FILE = 408
+
+# URL 쿼리의 세션 ID(_sid=...) — 로그·DB에 남기지 않도록 가린다.
+_SID_RE = re.compile(r"(_sid=)[^&\s'\"]+")
+
+
+def redact_sid(text: str) -> str:
+    """문자열 안의 `_sid=<값>`을 `_sid=***`로 바꾼다."""
+    return _SID_RE.sub(r"\1***", text)
+
+
+class RedactSidFilter(logging.Filter):
+    """로그 핸들러용 필터: 메시지와 traceback의 세션 ID를 가린다."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        if "_sid=" in msg:
+            record.msg = redact_sid(msg)
+            record.args = None
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text and "_sid=" in record.exc_text:
+            record.exc_text = redact_sid(record.exc_text)
+        return True
 
 # Auth 에러는 별도 매핑 (DSM은 auth 카테고리에 다른 코드 셋 사용)
 AUTH_ERROR_CODES: dict[int, str] = {

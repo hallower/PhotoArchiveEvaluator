@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ..nas.dsm import redact_sid
 from ..storage.models import EvalJob, Evaluation, Photo, PhotoPath, ScanJob
 from .exif import parse_bytes, parse_phash_bytes
 from .walker import FileEntry, Walker
@@ -79,7 +80,7 @@ def run_scan(
             j = s.get(ScanJob, job_id)
             if j:
                 j.state = "failed"
-                j.error = str(exc)
+                j.error = redact_sid(str(exc))
                 j.finished_at = _utc_now()
                 s.commit()
         raise
