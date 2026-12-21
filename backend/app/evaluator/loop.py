@@ -19,6 +19,7 @@ from collections.abc import Callable
 
 from sqlalchemy.orm import Session
 
+from ..nas.dsm import DSMError
 from ..settings_store import get_max_workers
 from ..storage.db import SessionLocal
 from .worker import EvaluatorWorker
@@ -26,6 +27,7 @@ from .worker import EvaluatorWorker
 log = logging.getLogger(__name__)
 
 IDLE_SLEEP_SEC = 5
+NAS_AUTH_BACKOFF_SEC = 60
 START_DELAY_SEC = 20
 
 _threads: list[threading.Thread] = []
@@ -73,6 +75,16 @@ def _thread_loop(worker: EvaluatorWorker, session_factory: Callable[[], Session]
         try:
             with session_factory() as s:
                 got = worker._process_one(s)
+        except DSMError as exc:
+            if exc.category != "auth":
+                log.exception("evaluator iteration failed")
+                got = False
+            else:
+                # 로그인 차단기가 켜진 동안은 네트워크 호출 없이 즉시 실패 — 조용히 오래 쉰다.
+                log.warning("NAS login unavailable (%s) — retry in %ds", exc, NAS_AUTH_BACKOFF_SEC)
+                if _stop.wait(NAS_AUTH_BACKOFF_SEC):
+                    break
+                continue
         except Exception:  # noqa: BLE001
             log.exception("evaluator iteration failed")
             got = False

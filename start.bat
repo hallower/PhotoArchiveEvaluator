@@ -105,6 +105,8 @@ if "%DO_SCAN%"=="1" (
 )
 echo [run] http://%PAE_HOST%:%PAE_PORT%   ^(Ctrl+C to stop^)
 cd backend
+REM NAS login check: prompts for OTP if 2-step verification is needed (never blocks startup).
+.\.venv\Scripts\python.exe -m scripts.nas_preflight
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host %PAE_HOST% --port %PAE_PORT%
 exit /b %ERRORLEVEL%
 

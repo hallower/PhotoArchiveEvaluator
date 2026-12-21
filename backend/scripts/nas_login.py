@@ -52,6 +52,10 @@ def main(url: str, user: str) -> None:
                 _show_shares(c)
             return
         except DSMError as exc:
+            if exc.code == 407:
+                # IP 차단 상태에서는 device_id 유효성을 알 수 없음 — 지우면 멀쩡한 토큰을 잃는다.
+                click.echo(f"    실패 ({exc}) — DSM에서 이 PC의 IP 차단을 먼저 해제하세요", err=True)
+                sys.exit(1)
             click.echo(f"    실패 ({exc}) — device_id 만료 또는 무효, 재발급 필요")
             clear_device_id(user)
 

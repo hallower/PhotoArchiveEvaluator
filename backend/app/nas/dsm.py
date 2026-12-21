@@ -61,6 +61,10 @@ AUTH_ERROR_CODES: dict[int, str] = {
     403: "2-step verification code required",
     404: "Failed to authenticate 2-step verification code",
     406: "Enforce to authenticate with 2-factor authentication code",
+    407: "Blocked IP source (DSM auto-block — too many failed logins)",
+    408: "Expired password, cannot change",
+    409: "Expired password",
+    410: "Password must be changed",
 }
 
 
@@ -171,7 +175,17 @@ class DSMClient:
             raise DSMError(data.get("error", {}).get("code", -1), category="auth")
         payload = data.get("data", {})
         self._sid = payload["sid"]
-        self._device_id = payload.get("did") or device_id
+        # DSM 버전에 따라 기기 토큰이 JSON(data.did) 대신 쿠키로 오기도 한다.
+        issued_did = (
+            payload.get("did")
+            or payload.get("device_id")
+            or resp.cookies.get("did")
+            or self._client.cookies.get("did")
+        )
+        # 진단용: 값은 남기지 않고 어떤 필드/쿠키가 왔는지만.
+        self.last_login_fields = sorted(payload.keys())
+        self.last_login_cookies = sorted({c.name for c in self._client.cookies.jar})
+        self._device_id = issued_did or device_id
         # 재로그인용 자격증명 캐시 — SID 만료 시 인증을 다시 거치지 않고 동일 파라미터 재사용.
         self._credentials = {
             "username": username,

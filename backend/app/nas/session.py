@@ -16,18 +16,28 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 
 from sqlalchemy.orm import Session
 
 from .credentials import DEVICE_NAME, load_config, load_device_id, load_password
-from .dsm import DSMClient
+from .dsm import DSMClient, DSMError
 
 log = logging.getLogger(__name__)
 
 _lock = threading.Lock()
 _client: DSMClient | None = None
+
+# 로그인 실패 회로 차단기. 인증 실패 후 같은 자격증명으로 계속 로그인하면
+# DSM 자동 차단(407 Blocked IP)에 걸리거나 차단 시간이 연장된다.
+# 실패 시 오류를 캐시하고 쿨다운 동안은 네트워크 로그인 없이 같은 오류를 즉시 다시 던진다.
+# reset_shared_client()(자격증명/설정 변경)로 즉시 해제.
+_BLOCKED_IP_COOLDOWN_SEC = 30 * 60  # 407: IP 차단 — DSM 차단 해제를 기다림
+_AUTH_FAIL_COOLDOWN_SEC = 6 * 60 * 60  # 400/401/403… — 사람이 고칠 때까지 사실상 정지
+_login_error: DSMError | None = None
+_login_retry_at: float = 0.0
 
 
 def _build_logged_in_client() -> DSMClient:
@@ -58,24 +68,44 @@ def get_shared_client() -> DSMClient:
     global _client
     if _client is not None and _client.authenticated:
         return _client
+    global _login_error, _login_retry_at
     with _lock:
         if _client is not None and _client.authenticated:
             return _client
+        if _login_error is not None and time.monotonic() < _login_retry_at:
+            raise _login_error
         if _client is not None:
             try:
                 _client.close()
             except Exception:  # noqa: BLE001
                 pass
             _client = None
-        _client = _build_logged_in_client()
+        try:
+            _client = _build_logged_in_client()
+        except DSMError as exc:
+            if exc.category == "auth":
+                cooldown = (
+                    _BLOCKED_IP_COOLDOWN_SEC if exc.code == 407 else _AUTH_FAIL_COOLDOWN_SEC
+                )
+                _login_error = exc
+                _login_retry_at = time.monotonic() + cooldown
+                log.error(
+                    "DSM login failed (%s) — suppressing login attempts for %d min "
+                    "(reset_shared_client() / NAS 재설정으로 해제)",
+                    exc,
+                    cooldown // 60,
+                )
+            raise
+        _login_error = None
         log.info("DSM shared client initialized")
         return _client
 
 
 def reset_shared_client() -> None:
-    """현재 공유 클라이언트를 종료. 자격증명·DSM 설정 변경 시 호출."""
-    global _client
+    """현재 공유 클라이언트를 종료. 자격증명·DSM 설정 변경 시 호출. 로그인 차단기도 해제."""
+    global _client, _login_error
     with _lock:
+        _login_error = None
         if _client is None:
             return
         try:

@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from ..ai.base import CaptionModel, ScoreModel, TagModel
 from ..ai.embed import EmbeddingModel, cosine_similarity
+from ..nas.dsm import DSMError
 from ..nas.session import get_shared_client
 from ..settings_store import get_documentary_prompt, get_eval_prompt
 from ..storage.models import Embedding, EvalJob, Evaluation, PhotoPath, PhotoTag, Tag
@@ -213,15 +214,19 @@ class EvaluatorWorker:
             doc_score = _prompt_score(doc_sim)
             # 태그는 이미 만들어둔 image embedding으로 cosine — 추가 GPU 호출 없음
             tag_result = self.tagger.tag_from_embedding(image_emb.vector)
-        except Exception as exc:  # noqa: BLE001
-            log.exception("eval failed for photo %d", photo_id)
+        except DSMError as exc:
+            if exc.category != "auth":
+                return self._mark_failed(session, job, photo_id, exc)
+            # NAS 로그인 실패는 사진 탓이 아님 — 시도 횟수를 돌려주고 잡을 대기열로 되돌린 뒤
+            # 호출자(루프)가 멈추거나 쉬도록 다시 던진다. 다음 잡으로 넘어가 로그인을 반복하지 않음.
+            job.attempts = max(0, job.attempts - 1)
+            job.state = "pending"
+            job.started_at = None
             job.last_error = str(exc)[:1000]
-            job.finished_at = _utc_now()
-            job.state = "failed" if job.attempts >= MAX_ATTEMPTS else "pending"
-            if job.state == "pending":
-                job.started_at = None
             session.commit()
-            return True
+            raise
+        except Exception as exc:  # noqa: BLE001
+            return self._mark_failed(session, job, photo_id, exc)
 
         # 1) 미학 점수 + 캡션 (AestheticV25 + Florence-2)
         session.add(
@@ -266,6 +271,16 @@ class EvaluatorWorker:
 
         job.state = "done"
         job.finished_at = _utc_now()
+        session.commit()
+        return True
+
+    def _mark_failed(self, session: Session, job: EvalJob, photo_id: int, exc: Exception) -> bool:
+        log.exception("eval failed for photo %d", photo_id)
+        job.last_error = str(exc)[:1000]
+        job.finished_at = _utc_now()
+        job.state = "failed" if job.attempts >= MAX_ATTEMPTS else "pending"
+        if job.state == "pending":
+            job.started_at = None
         session.commit()
         return True
 

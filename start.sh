@@ -120,4 +120,6 @@ if [ "$DO_SCAN" -eq 1 ]; then
 fi
 echo "[run] http://${HOST}:${PORT}  (Ctrl+C 로 종료)"
 cd backend
+# NAS 로그인 점검: 2단계 인증이 필요하면 OTP 입력 (실패해도 서버는 시작)
+./.venv/bin/python -m scripts.nas_preflight || true
 exec ./.venv/bin/python -m uvicorn app.main:app --host "${HOST}" --port "${PORT}"
