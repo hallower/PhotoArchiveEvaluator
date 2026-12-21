@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
-from ..nas.dsm import redact_sid
+from ..nas.dsm import DSMError, redact_sid
 from ..storage.models import EvalJob, Evaluation, Photo, PhotoPath, ScanJob
 from .exif import parse_bytes, parse_phash_bytes
 from .walker import FileEntry, Walker
@@ -65,7 +65,16 @@ def run_scan(
             job = s.get(ScanJob, job_id)
             unread: set[str] = set()  # 목록에는 있었지만 읽기 실패 — 파일은 있다
             for entry in walker.walk(root):
-                outcome = _process_file(s, walker, entry)
+                try:
+                    outcome = _process_file(s, walker, entry)
+                except Exception as exc:  # noqa: BLE001
+                    # 파일 하나(손상된 EXIF, 거대한 파노라마, 동시 스캔의 중복 삽입 등) 때문에
+                    # 스캔 전체를 버리지 않는다. NAS 인증 실패는 이후 파일도 다 실패하므로 중단.
+                    if isinstance(exc, DSMError) and exc.category == "auth":
+                        raise
+                    s.rollback()
+                    log.warning("scan: skipping %s: %s", entry.path, redact_sid(str(exc)))
+                    outcome = "failed"
                 job.discovered += 1
                 if outcome == "new":
                     job.new_photos += 1
@@ -244,10 +253,22 @@ def _process_file(session: Session, walker: Walker, entry: FileEntry) -> str:
             )
         )
     else:
+        old_photo_id = pp.photo_id
         pp.photo_id = photo.id
         pp.size_bytes = entry.size_bytes
         pp.mtime = entry.mtime
         pp.last_seen_at = _utc_now()
+        if old_photo_id != photo.id:
+            # 같은 경로의 파일이 편집돼 내용(sha)이 바뀌었다. 이전 사진에 남은 경로가 없으면
+            # 원본이 사라진 것이므로 missing으로 (경로 없는 active 사진이 남지 않게).
+            session.flush()
+            remaining = session.execute(
+                select(func.count(PhotoPath.id)).where(PhotoPath.photo_id == old_photo_id)
+            ).scalar_one()
+            if remaining == 0:
+                old = session.get(Photo, old_photo_id)
+                if old is not None and old.state == "active":
+                    old.state = "missing"
 
     if is_new_photo:
         _enqueue_basic(session, photo.id, priority=10)

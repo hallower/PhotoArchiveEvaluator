@@ -73,10 +73,9 @@ class DSMWalker:
             size = int(add.get("size") or 0)
             time_block = add.get("time") or {}
             mtime_unix = time_block.get("mtime")
-            mtime = (
-                datetime.fromtimestamp(int(mtime_unix), tz=timezone.utc)
-                if mtime_unix is not None
-                else _utc_now()
+            # mtime이 없으면 고정값 — 현재 시각을 쓰면 매 스캔마다 '변경됨'으로 보여 다시 받는다.
+            mtime = datetime.fromtimestamp(
+                int(mtime_unix) if mtime_unix is not None else 0, tz=timezone.utc
             )
             yield FileEntry(path=item["path"], size_bytes=size, mtime=mtime)
 
