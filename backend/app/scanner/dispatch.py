@@ -13,6 +13,7 @@ import posixpath
 import re
 import threading
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import select
@@ -20,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from ..nas.credentials import load_config, load_device_id, load_password
 from ..storage.models import PhotoPath
+from ._runner import mark_missing
 from .dsm import DSMScanner
 from .local import LocalScanner
 
@@ -178,11 +180,33 @@ def scan_saved_paths(session_factory: Callable[[], Session]) -> dict:
             def _run_dsm_chain(paths: list[str]) -> None:
                 # 단일 호출자(공유 DSMClient + host_lock)로 순차 진행 — NAS 부하 보호.
                 scanner = DSMScanner(session_factory, config, password, device_id=device_id)
+                # 모든 사진 경로의 부모 폴더를 훑으므로, 끝나면 사진 전체를 한 번에 판정할 수 있다.
+                batch_started = datetime.now(timezone.utc).replace(tzinfo=None)
+                failed_dirs: set[str] = set()
+                unread: set[str] = set()
                 for path in paths:
+                    report: dict = {}
                     try:
-                        scanner.scan(path)
+                        job_id = scanner.scan(path, report=report)
                     except Exception:  # noqa: BLE001
                         log.exception("dsm scan-saved failed for %s", path)
+                        job_id = -1
+                    if job_id < 0:
+                        # 실패했거나 다른 스캔이 돌고 있어 건너뜀 — 이 폴더의 사진은 판단하지 않는다.
+                        failed_dirs.add("/" + path.strip("/"))
+                    failed_dirs.update(report.get("failed_dirs") or [])
+                    unread.update(report.get("unread") or ())
+                try:
+                    with session_factory() as s:
+                        gone = mark_missing(
+                            s, scanner.nas_id, paths, batch_started, failed_dirs, unread
+                        )
+                    log.info(
+                        "scan-saved finished: %d folders, %d unreadable — marked %d photos missing",
+                        len(paths), len(failed_dirs), gone,
+                    )
+                except Exception:  # noqa: BLE001
+                    log.exception("scan-saved missing sweep failed")
 
             threading.Thread(
                 target=_run_dsm_chain,

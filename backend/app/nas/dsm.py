@@ -362,9 +362,13 @@ class DSMClient:
             try:
                 files = self.list_folder(folder_path, offset=offset, limit=page)
             except DSMError as exc:
-                log.warning("DSM list_folder failed at %s: %s — skipping subtree", folder_path, exc)
-                if failed is not None and exc.code != _FS_NO_SUCH_FILE:
-                    failed.append(folder_path)
+                if exc.code == _FS_NO_SUCH_FILE:
+                    # 폴더가 없어졌다(옮기거나 지움) — 오류가 아니라 사실. 사진은 missing 판정에 맡긴다.
+                    log.info("DSM folder not found, skipping: %s", folder_path)
+                else:
+                    log.warning("DSM list_folder failed at %s: %s — skipping subtree", folder_path, exc)
+                    if failed is not None:
+                        failed.append(folder_path)
                 return
             if not files:
                 break

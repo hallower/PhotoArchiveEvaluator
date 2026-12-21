@@ -100,7 +100,7 @@ class DSMScanner:
     def nas_id(self) -> str:
         return f"dsm:{self._config.username}@{_host_label(self._config.base_url)}"
 
-    def scan(self, root: str) -> int:
+    def scan(self, root: str, report: dict | None = None) -> int:
         # 중복 스캔 차단: 같은 (nas_id, root) 조합이 이미 돌고 있으면 곧바로 종료.
         key = (self.nas_id, root)
         with _ACTIVE_GUARD:
@@ -117,7 +117,7 @@ class DSMScanner:
             with host_lock:
                 client = get_shared_client()
                 walker = DSMWalker(client, nas_id=self.nas_id)
-                return run_scan(self._session_factory, walker, root)
+                return run_scan(self._session_factory, walker, root, report=report)
         finally:
             with _ACTIVE_GUARD:
                 _ACTIVE_SCANS.discard(key)

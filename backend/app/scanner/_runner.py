@@ -34,8 +34,12 @@ def run_scan(
     session_factory: Callable[[], Session],
     walker: Walker,
     root: str,
+    report: dict | None = None,
 ) -> int:
-    """root 폴더를 walker로 스캔. ScanJob.id 반환. 파일 단위 commit으로 재개 가능."""
+    """root 폴더를 walker로 스캔. ScanJob.id 반환. 파일 단위 commit으로 재개 가능.
+
+    report를 주면 이 스캔의 failed_dirs / unread를 담아 준다 (전체 재스캔의 일괄 판정용).
+    """
     log.info("scan start: nas_id=%s root=%s", walker.nas_id, root)
 
     # folders는 nas_id 정보를 포함해 retry 시 어느 스캐너로 다시 돌릴지 알 수 있게 한다.
@@ -85,6 +89,9 @@ def run_scan(
                 elif outcome == "failed":
                     unread.add(entry.path)
                 s.commit()
+            if report is not None:
+                report["failed_dirs"] = list(getattr(walker, "failed_dirs", None) or [])
+                report["unread"] = unread
             gone = _mark_missing_after_walk(s, walker, root, walk_started, unread)
             if gone:
                 log.info("scan %d: marked %d photos missing (not found under %s)", job_id, gone, root)
@@ -115,45 +122,60 @@ def _mark_missing_after_walk(
 ) -> int:
     """walk가 끝까지 끝난 뒤, root 아래에서 더 이상 보이지 않는 사진을 'missing'으로 표시.
 
-    사진은 경로가 하나라도 살아 있으면 active로 둔다. 살아 있다고 보는 경로:
-      - 이번 walk에서 보았다 (last_seen_at >= walk_started)
-      - 이번 walk 범위 밖이다 (다른 nas_id, root 밖) — 확인하지 않았으므로 판단하지 않음
-      - 목록을 읽지 못한 폴더(walker.failed_dirs) 아래이거나 읽기만 실패한 파일
-    경로 행은 지우지 않는다 — 옮겨진 폴더 찾기(relocate)가 옛 경로를 단서로 쓴다.
-    같은 파일이 다시 스캔되면 _process_file이 active로 되돌린다.
-
     walker가 failed_dirs를 제공하지 않으면(로컬 등: 목록 실패를 알 수 없음) 아무것도 하지 않는다.
     """
     failed_dirs = getattr(walker, "failed_dirs", None)
     if failed_dirs is None:
         return 0
-    root_norm = "/" + root.strip("/") if walker.nas_id.startswith("dsm:") else root.rstrip("/\\")
-    prefix = root_norm.rstrip("/") + "/"
-    failed_prefixes = tuple(d.rstrip("/") + "/" for d in failed_dirs)
-
-    def in_scope(nas_id: str, path: str) -> bool:
-        return nas_id == walker.nas_id and (path == root_norm or path.startswith(prefix))
-
-    def alive(nas_id: str, path: str, seen: datetime | None) -> bool:
-        if not in_scope(nas_id, path):
-            return True
-        if seen is not None and seen.replace(tzinfo=None) >= walk_started:
-            return True
-        return path in unread or path.startswith(failed_prefixes) or path.rstrip("/") in failed_dirs
-
-    # LIKE는 경로의 _ %를 와일드카드로 해석하므로 substr로 접두어를 비교한다.
-    under_root = or_(
-        PhotoPath.path == root_norm,
-        func.substr(PhotoPath.path, 1, len(prefix)) == prefix,
+    return mark_missing(
+        session, walker.nas_id, [root], walk_started, failed_dirs, unread
     )
+
+
+def mark_missing(
+    session: Session,
+    nas_id: str,
+    roots: list[str],
+    since: datetime,
+    failed_dirs: list[str] | set[str],
+    unread: set[str],
+) -> int:
+    """roots를 모두 훑은 뒤, 경로가 하나도 살아 있지 않은 active 사진을 'missing'으로 표시.
+
+    사진은 경로가 하나라도 살아 있으면 active로 둔다. 살아 있다고 보는 경로:
+      - since 이후에 보았다 (last_seen_at >= since)
+      - 확인 범위 밖이다 (다른 nas_id, 어느 root 아래도 아님) — 판단하지 않음
+      - 목록을 읽지 못한 폴더(failed_dirs) 아래이거나 읽기만 실패한 파일(unread)
+    전체 재스캔은 roots를 함께 넘긴다 — 폴더를 옮긴 사진은 옛 경로와 새 경로가 서로 다른
+    root에 있어서, root 하나씩 보면 '다른 경로가 범위 밖'이라 영원히 missing이 되지 않았다.
+    경로 행은 지우지 않는다 — 옮겨진 폴더 찾기(relocate)가 옛 경로를 단서로 쓴다.
+    같은 파일이 다시 스캔되면 _process_file이 active로 되돌린다.
+    """
+    dsm = nas_id.startswith("dsm:")
+    norm = ["/" + r.strip("/") if dsm else r.rstrip("/\\") for r in roots]
+    norm_set = set(norm)
+    prefixes = tuple(r.rstrip("/") + "/" for r in norm)
+    failed_set = {d.rstrip("/") for d in failed_dirs}
+    failed_prefixes = tuple(d + "/" for d in failed_set)
+
+    def in_scope(n: str, path: str) -> bool:
+        return n == nas_id and (path in norm_set or path.startswith(prefixes))
+
+    def alive(n: str, path: str, seen: datetime | None) -> bool:
+        if not in_scope(n, path):
+            return True
+        if seen is not None and seen.replace(tzinfo=None) >= since:
+            return True
+        return path in unread or path in failed_set or path.startswith(failed_prefixes)
+
+    # 범위 판정은 파이썬에서 (root가 수천 개일 수 있다). 후보: 오래된 경로가 있는 active 사진.
     candidates = session.execute(
         select(PhotoPath.photo_id)
         .join(Photo, Photo.id == PhotoPath.photo_id)
         .where(
             Photo.state == "active",
-            PhotoPath.nas_id == walker.nas_id,
-            under_root,
-            PhotoPath.last_seen_at < walk_started,
+            PhotoPath.nas_id == nas_id,
+            PhotoPath.last_seen_at < since,
         )
         .distinct()
     ).scalars().all()
@@ -163,11 +185,11 @@ def _mark_missing_after_walk(
     paths_by_photo: dict[int, list[tuple[str, str, datetime | None]]] = {}
     for i in range(0, len(candidates), 500):
         chunk = candidates[i : i + 500]
-        for pid, nas_id, path, seen in session.execute(
+        for pid, n, path, seen in session.execute(
             select(PhotoPath.photo_id, PhotoPath.nas_id, PhotoPath.path, PhotoPath.last_seen_at)
             .where(PhotoPath.photo_id.in_(chunk))
         ):
-            paths_by_photo.setdefault(pid, []).append((nas_id, path, seen))
+            paths_by_photo.setdefault(pid, []).append((n, path, seen))
 
     gone = [
         pid for pid, rows in paths_by_photo.items()
