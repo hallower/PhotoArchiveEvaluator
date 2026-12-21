@@ -114,18 +114,31 @@ def get_shared_client() -> DSMClient:
 
 
 def reset_shared_client() -> None:
-    """현재 공유 클라이언트를 종료. 자격증명·DSM 설정 변경 시 호출. 로그인 차단기도 해제."""
+    """공유 클라이언트를 교체 대상으로 만든다. 자격증명·DSM 설정 변경 시 호출. 로그인 차단기도 해제.
+
+    이전 클라이언트는 닫지 않고 참조만 놓는다 — 진행 중인 스캔·썸네일 요청이 그 객체를
+    쓰고 있으면, 닫는 순간 남은 파일이 전부 'client has been closed'로 실패했다.
+    다음 호출부터 새 클라이언트를 쓰고, 이전 객체는 사용이 끝나면 GC가 정리한다.
+    """
     global _client, _login_error
     with _lock:
         _login_error = None
         if _client is None:
             return
-        try:
-            _client.close()
-        except Exception:  # noqa: BLE001
-            pass
         _client = None
         log.info("DSM shared client reset")
+
+
+def close_shared_client() -> None:
+    """서버 종료 시 공유 클라이언트를 닫는다 (작업 스레드가 모두 멈춘 뒤)."""
+    global _client
+    with _lock:
+        c, _client = _client, None
+    if c is not None:
+        try:
+            c.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 @contextmanager

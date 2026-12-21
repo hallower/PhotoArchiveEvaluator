@@ -121,9 +121,9 @@ async def lifespan(app: FastAPI):
         evaluator_loop.stop()
         scheduler.stop()
         try:
-            from .nas.session import reset_shared_client
+            from .nas.session import close_shared_client
 
-            reset_shared_client()
+            close_shared_client()
         except Exception:  # noqa: BLE001
             logger.warning("DSM shared client cleanup failed", exc_info=True)
 
