@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from collections.abc import Iterator
@@ -39,19 +40,34 @@ DSM_ERROR_CODES: dict[int, str] = {
     106: "Session timeout",
     107: "Session interrupted by duplicate login",
     119: "SID not found",
-    400: "No such file or directory",
-    401: "Invalid file type",
-    402: "File access denied",
-    403: "File path too long",
-    404: "Internal error (FileStation)",
-    405: "File already exists",
-    406: "Disk quota exceeded",
-    407: "Out of internal disk space",
-    408: "Out of external disk space",
-    409: "Request data limit exceeded",
-    # Auth-specific
-    400_001: "No such account or incorrect password",  # placeholder — 실제 코드는 400 계열 + 메시지로 구분
+    # FileStation 공통 (File Station Official API Guide)
+    400: "Invalid parameter of file operation",
+    401: "Unknown error of file operation",
+    402: "System is too busy",
+    403: "Invalid user does this file operation",
+    404: "Invalid group does this file operation",
+    405: "Invalid user and group does this file operation",
+    406: "Can't get user/group information from the account server",
+    407: "Operation not permitted",
+    408: "No such file or directory",
+    409: "Non-supported file system",
+    410: "Failed to connect internet-based file system",
+    411: "Read-only file system",
+    412: "Filename too long in the non-encrypted file system",
+    413: "Filename too long in the encrypted file system",
+    414: "File already exists",
+    415: "Disk quota exceeded",
+    416: "No space left on device",
+    417: "Input/output error",
+    418: "Illegal name or path",
+    419: "Illegal file name",
+    420: "Illegal file name on FAT file system",
+    421: "Device or resource busy",
+    599: "No such task of the file operation",
 }
+
+# FileStation: 경로 없음
+_FS_NO_SUCH_FILE = 408
 
 # Auth 에러는 별도 매핑 (DSM은 auth 카테고리에 다른 코드 셋 사용)
 AUTH_ERROR_CODES: dict[int, str] = {
@@ -324,6 +340,9 @@ class DSMClient:
             "_sid": sid_at_call,
         }
         resp = self._client.get(f"{self.base_url}/webapi/entry.cgi", params=params)
+        if resp.status_code == 502 and not self._path_exists(path):
+            # DSM은 없는 경로를 다운로드하면 JSON 에러 대신 HTML 502 페이지를 준다.
+            raise FileNotFoundError(f"NAS file missing (moved or deleted?): {path}")
         resp.raise_for_status()
         # SID 만료 시 DSM은 binary 대신 JSON 에러를 반환할 수 있다.
         ctype = resp.headers.get("content-type", "")
@@ -339,6 +358,22 @@ class DSMClient:
                     return self._download_attempt(path, allow_relogin=False)
                 raise DSMError(code)
         return resp.content
+
+    def _path_exists(self, path: str) -> bool:
+        """getinfo로 존재 확인. 판단할 수 없으면(다른 오류) True — 없다고 단정하지 않는다."""
+        try:
+            data = self._call(
+                "SYNO.FileStation.List", 2, "getinfo", path=json.dumps([path], ensure_ascii=False)
+            )
+        except DSMError as exc:
+            return exc.code != _FS_NO_SUCH_FILE
+        except Exception:  # noqa: BLE001
+            return True
+        files = data.get("files") or []
+        if not files:
+            return True
+        code = (files[0].get("code") if isinstance(files[0], dict) else None)
+        return code != _FS_NO_SUCH_FILE
 
     def stream_download(self, path: str, chunk_size: int = 1 << 16) -> Iterator[bytes]:
         """대용량 파일은 chunk 스트림으로."""

@@ -225,6 +225,11 @@ class EvaluatorWorker:
             job.last_error = str(exc)[:1000]
             session.commit()
             raise
+        except FileNotFoundError as exc:
+            # 파일이 옮겨졌거나 지워짐 — 재시도해도 같은 결과이므로 바로 failed.
+            log.warning("eval skipped for photo %d: %s", photo_id, exc)
+            job.attempts = max(job.attempts, MAX_ATTEMPTS)
+            return self._mark_failed(session, job, photo_id, exc, with_traceback=False)
         except Exception as exc:  # noqa: BLE001
             return self._mark_failed(session, job, photo_id, exc)
 
@@ -274,8 +279,17 @@ class EvaluatorWorker:
         session.commit()
         return True
 
-    def _mark_failed(self, session: Session, job: EvalJob, photo_id: int, exc: Exception) -> bool:
-        log.exception("eval failed for photo %d", photo_id)
+    def _mark_failed(
+        self,
+        session: Session,
+        job: EvalJob,
+        photo_id: int,
+        exc: Exception,
+        *,
+        with_traceback: bool = True,
+    ) -> bool:
+        if with_traceback:
+            log.exception("eval failed for photo %d", photo_id)
         job.last_error = str(exc)[:1000]
         job.finished_at = _utc_now()
         job.state = "failed" if job.attempts >= MAX_ATTEMPTS else "pending"
@@ -285,12 +299,23 @@ class EvaluatorWorker:
         return True
 
     def _read_for_photo(self, session: Session, photo_id: int) -> bytes:
-        pp = session.execute(
-            select(PhotoPath).where(PhotoPath.photo_id == photo_id).limit(1)
-        ).scalar_one_or_none()
-        if pp is None:
+        # 같은 사진(sha256)이 여러 경로에 있을 수 있다 — 파일을 옮기면 재스캔이 새 경로를
+        # 추가하고 옛 경로는 남는다. 최근에 본 경로부터 시도하고 없는 경로는 건너뛴다.
+        paths = session.execute(
+            select(PhotoPath)
+            .where(PhotoPath.photo_id == photo_id)
+            .order_by(PhotoPath.last_seen_at.desc(), PhotoPath.id.desc())
+        ).scalars().all()
+        if not paths:
             raise RuntimeError(f"photo {photo_id} has no path")
-        return self._read_bytes(session, pp)
+        missing: FileNotFoundError | None = None
+        for pp in paths:
+            try:
+                return self._read_bytes(session, pp)
+            except FileNotFoundError as exc:
+                missing = exc
+        assert missing is not None
+        raise missing
 
     def _read_bytes(self, session: Session, pp: PhotoPath) -> bytes:
         if pp.nas_id == "local":
