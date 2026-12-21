@@ -19,6 +19,7 @@ import json
 import logging
 import re
 import threading
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -28,6 +29,9 @@ log = logging.getLogger(__name__)
 
 # SID 만료/유효 안 됨을 나타내는 DSM 에러 코드들. 자동 재로그인 후 재시도 대상.
 _SID_INVALID_CODES = frozenset({105, 106, 107, 119})
+# 재로그인 실패 후 다시 시도하지 않는 시간 (session.py 로그인 차단기와 같은 기준).
+_RELOGIN_BLOCKED_COOLDOWN = 30 * 60  # 407 IP 차단
+_RELOGIN_AUTH_COOLDOWN = 6 * 60 * 60  # 비밀번호·권한 문제 — 사람이 고칠 때까지
 
 
 # DSM Auth / FileStation 에러 코드 (전체는 공식 문서 참조)
@@ -146,6 +150,10 @@ class DSMClient:
         self._credentials: dict[str, Any] | None = None
         # 동시에 여러 스레드가 SID 만료를 감지해도 한 번만 재로그인하도록.
         self._relogin_lock = threading.Lock()
+        # 재로그인 실패를 잠시 기억 — 기다리던 스레드들이 줄줄이 다시 로그인을 시도하면
+        # 짧은 시간에 로그인 실패가 몰려 DSM이 IP를 차단(407)할 수 있다.
+        self._relogin_error: Exception | None = None
+        self._relogin_retry_at = 0.0
         # 공유 클라이언트(close()가 다른 곳에서 관리됨)인지 표시 — __exit__에서 logout/close 막음.
         self._shared = False
 
@@ -260,9 +268,26 @@ class DSMClient:
         with self._relogin_lock:
             if self._sid != prior_sid and self._sid is not None:
                 return  # 다른 스레드가 이미 재로그인 완료
-            self._sid = None
-            self.login(**self._credentials)
+            if self._relogin_error is not None and time.monotonic() < self._relogin_retry_at:
+                raise self._relogin_error  # 방금 실패했다 — 다시 시도하지 않는다
+            # 이전 sid는 새 로그인이 성공할 때까지 둔다. None으로 비우면 그 사이 다른 스레드의
+            # 요청이 "not logged in"으로 실패한다.
+            try:
+                self.login(**self._credentials)
+            except DSMError as exc:
+                cooldown = _RELOGIN_BLOCKED_COOLDOWN if exc.code == 407 else _RELOGIN_AUTH_COOLDOWN
+                self._remember_relogin_failure(exc, cooldown if exc.category == "auth" else 60)
+                raise
+            except (httpx.HTTPError, OSError) as exc:
+                self._remember_relogin_failure(exc, 60)
+                raise
+            self._relogin_error = None
             log.info("DSM relogin ok")
+
+    def _remember_relogin_failure(self, exc: Exception, cooldown: float) -> None:
+        self._relogin_error = exc
+        self._relogin_retry_at = time.monotonic() + cooldown
+        log.error("DSM relogin failed (%s) — not retrying for %d s", redact_sid(str(exc)), cooldown)
 
     @property
     def device_id(self) -> str | None:

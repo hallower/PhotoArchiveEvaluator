@@ -20,10 +20,11 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+import httpx
 from sqlalchemy.orm import Session
 
 from .credentials import DEVICE_NAME, load_config, load_device_id, load_password
-from .dsm import DSMClient, DSMError
+from .dsm import DSMClient, DSMError, redact_sid
 
 log = logging.getLogger(__name__)
 
@@ -36,7 +37,9 @@ _client: DSMClient | None = None
 # reset_shared_client()(자격증명/설정 변경)로 즉시 해제.
 _BLOCKED_IP_COOLDOWN_SEC = 30 * 60  # 407: IP 차단 — DSM 차단 해제를 기다림
 _AUTH_FAIL_COOLDOWN_SEC = 6 * 60 * 60  # 400/401/403… — 사람이 고칠 때까지 사실상 정지
-_login_error: DSMError | None = None
+# NAS가 꺼졌거나 네트워크가 끊긴 경우. 짧게 쉬어 요청마다 30초 타임아웃을 줄줄이 기다리지 않게.
+_UNREACHABLE_COOLDOWN_SEC = 60
+_login_error: Exception | None = None
 _login_retry_at: float = 0.0
 
 
@@ -95,6 +98,15 @@ def get_shared_client() -> DSMClient:
                     exc,
                     cooldown // 60,
                 )
+            raise
+        except (httpx.HTTPError, OSError) as exc:
+            _login_error = exc
+            _login_retry_at = time.monotonic() + _UNREACHABLE_COOLDOWN_SEC
+            log.warning(
+                "DSM unreachable (%s) — retrying login after %d s",
+                redact_sid(str(exc)),
+                _UNREACHABLE_COOLDOWN_SEC,
+            )
             raise
         _login_error = None
         log.info("DSM shared client initialized")
