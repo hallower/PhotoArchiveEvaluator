@@ -11,7 +11,7 @@ import logging
 from collections.abc import Callable
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from ..nas.dsm import redact_sid
@@ -58,9 +58,12 @@ def run_scan(
         s.refresh(job)
         job_id = job.id
 
+    # 이 시각 이후 last_seen_at이 갱신되지 않은 경로 = 이번 walk에서 보지 못한 경로.
+    walk_started = _utc_now().replace(tzinfo=None)
     try:
         with session_factory() as s:
             job = s.get(ScanJob, job_id)
+            unread: set[str] = set()  # 목록에는 있었지만 읽기 실패 — 파일은 있다
             for entry in walker.walk(root):
                 outcome = _process_file(s, walker, entry)
                 job.discovered += 1
@@ -70,7 +73,12 @@ def run_scan(
                     job.changed += 1
                 elif outcome == "skipped":
                     job.skipped += 1
+                elif outcome == "failed":
+                    unread.add(entry.path)
                 s.commit()
+            gone = _mark_missing_after_walk(s, walker, root, walk_started, unread)
+            if gone:
+                log.info("scan %d: marked %d photos missing (not found under %s)", job_id, gone, root)
             job.state = "done"
             job.finished_at = _utc_now()
             s.commit()
@@ -87,6 +95,83 @@ def run_scan(
 
     log.info("scan done: job_id=%d", job_id)
     return job_id
+
+
+def _mark_missing_after_walk(
+    session: Session,
+    walker: Walker,
+    root: str,
+    walk_started: datetime,
+    unread: set[str],
+) -> int:
+    """walk가 끝까지 끝난 뒤, root 아래에서 더 이상 보이지 않는 사진을 'missing'으로 표시.
+
+    사진은 경로가 하나라도 살아 있으면 active로 둔다. 살아 있다고 보는 경로:
+      - 이번 walk에서 보았다 (last_seen_at >= walk_started)
+      - 이번 walk 범위 밖이다 (다른 nas_id, root 밖) — 확인하지 않았으므로 판단하지 않음
+      - 목록을 읽지 못한 폴더(walker.failed_dirs) 아래이거나 읽기만 실패한 파일
+    경로 행은 지우지 않는다 — 옮겨진 폴더 찾기(relocate)가 옛 경로를 단서로 쓴다.
+    같은 파일이 다시 스캔되면 _process_file이 active로 되돌린다.
+
+    walker가 failed_dirs를 제공하지 않으면(로컬 등: 목록 실패를 알 수 없음) 아무것도 하지 않는다.
+    """
+    failed_dirs = getattr(walker, "failed_dirs", None)
+    if failed_dirs is None:
+        return 0
+    root_norm = "/" + root.strip("/") if walker.nas_id.startswith("dsm:") else root.rstrip("/\\")
+    prefix = root_norm.rstrip("/") + "/"
+    failed_prefixes = tuple(d.rstrip("/") + "/" for d in failed_dirs)
+
+    def in_scope(nas_id: str, path: str) -> bool:
+        return nas_id == walker.nas_id and (path == root_norm or path.startswith(prefix))
+
+    def alive(nas_id: str, path: str, seen: datetime | None) -> bool:
+        if not in_scope(nas_id, path):
+            return True
+        if seen is not None and seen.replace(tzinfo=None) >= walk_started:
+            return True
+        return path in unread or path.startswith(failed_prefixes) or path.rstrip("/") in failed_dirs
+
+    # LIKE는 경로의 _ %를 와일드카드로 해석하므로 substr로 접두어를 비교한다.
+    under_root = or_(
+        PhotoPath.path == root_norm,
+        func.substr(PhotoPath.path, 1, len(prefix)) == prefix,
+    )
+    candidates = session.execute(
+        select(PhotoPath.photo_id)
+        .join(Photo, Photo.id == PhotoPath.photo_id)
+        .where(
+            Photo.state == "active",
+            PhotoPath.nas_id == walker.nas_id,
+            under_root,
+            PhotoPath.last_seen_at < walk_started,
+        )
+        .distinct()
+    ).scalars().all()
+    if not candidates:
+        return 0
+
+    paths_by_photo: dict[int, list[tuple[str, str, datetime | None]]] = {}
+    for i in range(0, len(candidates), 500):
+        chunk = candidates[i : i + 500]
+        for pid, nas_id, path, seen in session.execute(
+            select(PhotoPath.photo_id, PhotoPath.nas_id, PhotoPath.path, PhotoPath.last_seen_at)
+            .where(PhotoPath.photo_id.in_(chunk))
+        ):
+            paths_by_photo.setdefault(pid, []).append((nas_id, path, seen))
+
+    gone = [
+        pid for pid, rows in paths_by_photo.items()
+        if not any(alive(n, p, seen) for n, p, seen in rows)
+    ]
+    for i in range(0, len(gone), 500):
+        session.execute(
+            update(Photo)
+            .where(Photo.id.in_(gone[i : i + 500]), Photo.state == "active")
+            .values(state="missing")
+        )
+    session.commit()
+    return len(gone)
 
 
 def _process_file(session: Session, walker: Walker, entry: FileEntry) -> str:

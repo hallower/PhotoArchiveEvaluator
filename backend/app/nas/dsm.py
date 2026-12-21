@@ -318,12 +318,16 @@ class DSMClient:
         self,
         folder_path: str,
         suffixes: tuple[str, ...] = (".jpg", ".jpeg"),
+        failed: list[str] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """folder_path 하위를 재귀 walk. 파일 항목만 yield (additional에 size/time 포함).
 
         견고성:
         - leading '/' 자동 보정 (DSM은 절대경로 요구)
         - 단일 폴더의 list 실패는 해당 서브트리만 스킵하고 계속 진행
+        - failed를 주면 목록을 끝까지 읽지 못한 폴더를 기록한다. "폴더 없음"(408)은 실패가
+          아니라 실제로 없는 것이므로 기록하지 않는다. 호출자는 failed 아래 경로를
+          "보지 못했다"고 해서 사라졌다고 판단하면 안 된다.
         """
         if folder_path and not folder_path.startswith("/"):
             folder_path = "/" + folder_path
@@ -335,13 +339,15 @@ class DSMClient:
                 files = self.list_folder(folder_path, offset=offset, limit=page)
             except DSMError as exc:
                 log.warning("DSM list_folder failed at %s: %s — skipping subtree", folder_path, exc)
+                if failed is not None and exc.code != _FS_NO_SUCH_FILE:
+                    failed.append(folder_path)
                 return
             if not files:
                 break
             for item in files:
                 try:
                     if item.get("isdir"):
-                        yield from self.walk(item.get("path", ""), suffixes=suffixes)
+                        yield from self.walk(item.get("path", ""), suffixes=suffixes, failed=failed)
                     else:
                         name = item.get("name", "").lower()
                         if not suffixes or name.endswith(suffixes):
@@ -352,6 +358,8 @@ class DSMClient:
                         item.get("path") or item.get("name"),
                         exc,
                     )
+                    if failed is not None and item.get("path"):
+                        failed.append(item["path"])
                     continue
             if len(files) < page:
                 break

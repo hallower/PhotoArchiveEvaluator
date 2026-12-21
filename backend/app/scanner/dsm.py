@@ -63,9 +63,12 @@ class DSMWalker:
     def __init__(self, client: DSMClient, nas_id: str) -> None:
         self._client = client
         self.nas_id = nas_id
+        # 마지막 walk에서 목록을 읽지 못한 폴더. run_scan이 사라진 사진을 판단할 때 제외한다.
+        self.failed_dirs: list[str] = []
 
     def walk(self, root: str) -> Iterator[FileEntry]:
-        for item in self._client.walk(root):
+        self.failed_dirs = []
+        for item in self._client.walk(root, failed=self.failed_dirs):
             add = item.get("additional", {}) or {}
             size = int(add.get("size") or 0)
             time_block = add.get("time") or {}
