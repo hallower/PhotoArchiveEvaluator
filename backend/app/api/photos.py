@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import io
 import logging
+import os
+import threading
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -22,6 +25,7 @@ from pydantic import BaseModel, Field
 from ..auth.dependencies import require_auth
 from ..config import settings
 from ..evaluator.cluster import cluster_by_phash, group_clusters
+from ..nas.dsm import redact_sid
 from ..nas.session import open_dsm_client
 from ..storage.db import get_session
 from ..storage.models import (
@@ -632,34 +636,74 @@ def get_thumb(
 
     cache_path = settings.thumb_dir / f"{photo_id}_{size}.jpg"
     if not cache_path.exists():
-        # 같은 사진이 여러 경로에 있을 수 있다(파일 이동 후 재스캔) — 최근 확인된 경로부터,
-        # 없는 경로는 건너뛴다.
-        paths = session.execute(
-            select(PhotoPath)
-            .where(PhotoPath.photo_id == photo_id)
-            .order_by(PhotoPath.last_seen_at.desc(), PhotoPath.id.desc())
-        ).scalars().all()
-        if not paths:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "photo path not found")
-        src = None
+        # 같은 사진·크기를 동시에 요청하면 한 번만 만든다(나머지는 기다렸다가 캐시를 씀).
+        with _THUMB_LOCKS[hash((photo_id, size)) % len(_THUMB_LOCKS)]:
+            if not cache_path.exists():
+                _build_thumb(session, photo_id, size, cache_path)
+    return FileResponse(cache_path, media_type="image/jpeg")
+
+
+# 사진별 생성 lock (striped — 메모리 고정)
+_THUMB_LOCKS = [threading.Lock() for _ in range(64)]
+# NAS 일시 오류(502·타임아웃·세션 갱신 순간 등)는 한 번 더 시도한다.
+_THUMB_SOURCE_ATTEMPTS = 2
+
+
+def _build_thumb(session: Session, photo_id: int, size: int, cache_path: Path) -> None:
+    # 같은 사진이 여러 경로에 있을 수 있다(파일 이동 후 재스캔) — 최근 확인된 경로부터,
+    # 없는 경로는 건너뛴다.
+    paths = session.execute(
+        select(PhotoPath)
+        .where(PhotoPath.photo_id == photo_id)
+        .order_by(PhotoPath.last_seen_at.desc(), PhotoPath.id.desc())
+    ).scalars().all()
+    if not paths:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "photo path not found")
+
+    src = None
+    transient: Exception | None = None
+    for attempt in range(_THUMB_SOURCE_ATTEMPTS):
+        transient = None
         for pp in paths:
             try:
                 src = _open_source_image(session, pp)
                 break
             except FileNotFoundError:
                 continue
-        if src is None:
-            raise HTTPException(status.HTTP_410_GONE, "source file missing")
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            with src as img:
-                img = ImageOps.exif_transpose(img).convert("RGB")
-                img.thumbnail((size, size), Image.LANCZOS)
-                img.save(cache_path, "JPEG", quality=82, optimize=True)
-        except (UnidentifiedImageError, OSError) as exc:
-            log.warning("thumb generation failed for %d: %s", photo_id, exc)
-            raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "thumb generation failed") from exc
-    return FileResponse(cache_path, media_type="image/jpeg")
+            except Exception as exc:  # noqa: BLE001 — NAS/네트워크 일시 오류
+                transient = exc
+        if src is not None or transient is None:
+            break
+        if attempt + 1 < _THUMB_SOURCE_ATTEMPTS:
+            time.sleep(0.5)
+    if src is None:
+        if transient is not None:
+            # 이전에는 기록 없이 500이 나가 원인을 알 수 없었다 — 앱 로그에 남기고 503.
+            log.warning(
+                "thumb source read failed for %d: %s: %s",
+                photo_id, type(transient).__name__, redact_sid(str(transient)),
+            )
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "source temporarily unavailable",
+                headers={"Retry-After": "5"},
+            )
+        raise HTTPException(status.HTTP_410_GONE, "source file missing")
+
+    # 임시 파일에 쓴 뒤 교체 — 쓰는 도중의 빈/잘린 파일을 다른 요청이 내보내지 않게.
+    tmp_path = cache_path.with_suffix(f".{threading.get_ident()}.tmp")
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        with src as img:
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            img.thumbnail((size, size), Image.LANCZOS)
+            img.save(tmp_path, "JPEG", quality=82, optimize=True)
+        os.replace(tmp_path, cache_path)
+    except (UnidentifiedImageError, OSError) as exc:
+        log.warning("thumb generation failed for %d: %s", photo_id, exc)
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "thumb generation failed") from exc
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _open_source_image(session: Session, pp: PhotoPath):

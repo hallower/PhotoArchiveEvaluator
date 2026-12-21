@@ -774,6 +774,64 @@ function thumbSrc(url: string, bust?: number): string {
   return `${url}${url.includes("?") ? "&" : "?"}r=${bust}`;
 }
 
+// 썸네일 요청이 일시적으로 실패(NAS 502·타임아웃 등)하면 잠시 뒤 다시 요청한다.
+// 모두 실패해야 깨진 썸네일로 보고한다.
+const THUMB_RETRY_DELAYS_MS = [2_000, 8_000, 20_000];
+
+function RetryingThumb({
+  id,
+  url,
+  bust,
+  alt,
+  onThumbError,
+  onThumbLoad,
+}: {
+  id: number;
+  url: string;
+  bust?: number;
+  alt: string;
+  onThumbError?: (id: number) => void;
+  onThumbLoad?: (id: number) => void;
+}) {
+  const [attempt, setAttempt] = useState(0);
+  const timer = useRef<number | null>(null);
+
+  // 외부에서 다시 요청하라고 하면(bust 변경) 재시도 횟수를 초기화
+  useEffect(() => {
+    setAttempt(0);
+  }, [bust, url]);
+  useEffect(
+    () => () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+    },
+    [],
+  );
+
+  const base = thumbSrc(url, bust);
+  const src =
+    attempt === 0 ? base : `${base}${base.includes("?") ? "&" : "?"}retry=${attempt}`;
+
+  return (
+    <img
+      src={src}
+      alt={alt}
+      className="thumb"
+      loading="lazy"
+      onError={() => {
+        if (attempt < THUMB_RETRY_DELAYS_MS.length) {
+          timer.current = window.setTimeout(
+            () => setAttempt((a) => a + 1),
+            THUMB_RETRY_DELAYS_MS[attempt],
+          );
+        } else {
+          onThumbError?.(id);
+        }
+      }}
+      onLoad={() => onThumbLoad?.(id)}
+    />
+  );
+}
+
 function Card({
   photo,
   isSelected,
@@ -807,13 +865,13 @@ function Card({
       onClick={onClick}
       style={isSelected ? { borderColor: "var(--accent)", boxShadow: "0 0 0 2px var(--accent)" } : {}}
     >
-      <img
-        src={thumbSrc(photo.thumb_url, thumbBust)}
+      <RetryingThumb
+        id={photo.id}
+        url={photo.thumb_url}
+        bust={thumbBust}
         alt={`photo ${photo.id}`}
-        className="thumb"
-        loading="lazy"
-        onError={() => onThumbError?.(photo.id)}
-        onLoad={() => onThumbLoad?.(photo.id)}
+        onThumbError={onThumbError}
+        onThumbLoad={onThumbLoad}
       />
       <div
         onClick={(e) => {
@@ -942,13 +1000,13 @@ function ClusterCard({
         }}
       />
       <div style={{ position: "relative", zIndex: 1 }}>
-        <img
-          src={thumbSrc(preview.thumb_url, thumbBust)}
+        <RetryingThumb
+          id={preview.id}
+          url={preview.thumb_url}
+          bust={thumbBust}
           alt={`cluster ${cluster.cluster_id}`}
-          className="thumb"
-          loading="lazy"
-          onError={() => onThumbError?.(preview.id)}
-          onLoad={() => onThumbLoad?.(preview.id)}
+          onThumbError={onThumbError}
+          onThumbLoad={onThumbLoad}
         />
         <div
           style={{
