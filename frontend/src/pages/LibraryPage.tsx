@@ -49,6 +49,17 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
   const [showContests, setShowContests] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
+  // 썸네일 깨짐 추적 → 안내 배너 + NAS 재스캔.
+  // brokenThumbs: 불러오지 못한 사진 id. thumbBust: 재스캔 후 썸네일을 다시 요청하기 위한 값.
+  const [brokenThumbs, setBrokenThumbs] = useState<Set<number>>(new Set());
+  const [brokenDismissed, setBrokenDismissed] = useState(false);
+  const [rescanState, setRescanState] = useState<"idle" | "starting" | "running">("idle");
+  const [thumbBust, setThumbBust] = useState(0);
+  const rescanJobsBaseline = useRef<Set<number> | null>(null);
+  const reportBrokenThumb = useCallback((id: number) => {
+    setBrokenThumbs((cur) => (cur.has(id) ? cur : new Set(cur).add(id)));
+  }, []);
+
   // 주기 폴링 기준선 — 첫 폴링은 과거 내역으로 토스트를 띄우지 않기 위해 추적
   const seenDoneJobs = useRef<Set<number>>(new Set());
   const prevEvalDone = useRef<number | null>(null);
@@ -175,6 +186,33 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
     }
     setQueue(q);
 
+    // 재스캔 완료 감지: 버튼을 누른 뒤 생긴 스캔 잡이 모두 끝나면 썸네일을 다시 요청.
+    const baseline = rescanJobsBaseline.current;
+    if (baseline) {
+      const fresh = jobs.filter((j) => !baseline.has(j.id));
+      if (fresh.length > 0 && fresh.every((j) => j.state !== "running" && j.state !== "pending")) {
+        rescanJobsBaseline.current = null;
+        setRescanState("idle");
+        setBrokenThumbs(new Set());
+        setBrokenDismissed(false);
+        setThumbBust(Date.now());
+        const failed = fresh.filter((j) => j.state === "failed").length;
+        // relocate 잡: changed = 다시 연결한 파일 수, skipped = 이름으로 찾지 못한 폴더 수
+        const relocJobs = fresh.filter((j) => (j.folders ?? "").includes('"relocate"'));
+        const relinked = relocJobs.reduce((n, j) => n + j.changed, 0);
+        const notFound = relocJobs.reduce((n, j) => n + j.skipped, 0);
+        if (failed > 0) {
+          pushToast(`⚠️ 경로 복구가 끝났지만 ${failed}건 실패했습니다 — 스캔 기록을 확인하세요`, "scan");
+        } else {
+          pushToast(
+            `🔄 옮겨진 사진 ${relinked}장을 새 위치에 다시 연결했습니다` +
+              (notFound > 0 ? ` (이름으로 못 찾은 폴더 ${notFound}개는 전체 스캔으로 확인)` : ""),
+            "scan",
+          );
+        }
+      }
+    }
+
     if (!pollReady.current) {
       // 첫 폴링은 기준선만 기록 — 과거 내역으로 토스트를 띄우지 않음
       for (const j of jobs) {
@@ -251,6 +289,28 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
       alert("NAS 스캔이 백그라운드로 시작되었습니다.");
     } catch (e) {
       alert(`실패: ${e instanceof Error ? e.message : e}`);
+    }
+  };
+
+  const triggerRescanNas = async () => {
+    setRescanState("starting");
+    try {
+      // 이미 끝난 스캔 잡을 기준선으로 — 진행 중이던 잡과 새로 생긴 잡이 모두 끝나면 완료.
+      const before = await api.scan.jobs({ limit: 50 });
+      rescanJobsBaseline.current = new Set(
+        before.filter((j) => j.state !== "running" && j.state !== "pending").map((j) => j.id),
+      );
+      const res = await api.scan.rescanNas();
+      if (res.started.length === 0 && res.already_running.length > 0) {
+        pushToast(`이미 경로 복구 중입니다 (${res.already_running.join(", ")})`, "scan");
+      } else {
+        pushToast(`🔍 옮겨진 폴더 찾는 중 (${res.started.join(", ")}) — 몇 분 걸릴 수 있습니다`, "scan");
+      }
+      setRescanState("running");
+    } catch (e) {
+      rescanJobsBaseline.current = null;
+      setRescanState("idle");
+      alert(`재스캔 시작 실패: ${e instanceof Error ? e.message : e}`);
     }
   };
 
@@ -538,6 +598,29 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
         </div>
       )}
 
+      {(rescanState !== "idle" || (brokenThumbs.size > 0 && !brokenDismissed)) && (
+        <div className="thumb-warning">
+          {rescanState === "idle" ? (
+            <>
+              <span>
+                ⚠️ 원본을 찾지 못한 사진이 <b>{brokenThumbs.size}장</b> 있습니다. NAS에서 폴더를
+                옮겼다면 새 위치를 찾아 다시 연결할 수 있습니다 (평가 점수는 유지됩니다).
+              </span>
+              <button onClick={() => void triggerRescanNas()}>옮겨진 폴더 찾기</button>
+              <button className="ghost" onClick={() => setBrokenDismissed(true)}>
+                닫기
+              </button>
+            </>
+          ) : (
+            <span>
+              🔍 옮겨진 폴더를 찾아 다시 연결하는 중
+              {rescanState === "starting" ? " (시작 중)" : ""}... 이름으로 찾지 못한 폴더가
+              있으면 이어서 전체 스캔을 합니다. 끝나면 썸네일을 자동으로 다시 불러옵니다.
+            </span>
+          )}
+        </div>
+      )}
+
       {loading && items.length === 0 ? (
         <div className="empty">불러오는 중...</div>
       ) : items.length === 0 ? (
@@ -550,6 +633,8 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
                 key={`c-${it.cluster_id}`}
                 cluster={it}
                 onClick={() => setOpenCluster(it)}
+                thumbBust={thumbBust}
+                onThumbError={reportBrokenThumb}
               />
             ) : (
               <Card
@@ -558,6 +643,8 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
                 isSelected={selected.has(it.id)}
                 onToggleSelect={() => toggleSelected(it.id)}
                 onClick={() => setOpenPhotoId(it.id)}
+                thumbBust={thumbBust}
+                onThumbError={reportBrokenThumb}
               />
             ),
           )}
@@ -623,16 +710,26 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
   );
 }
 
+/** 재스캔 후 다시 요청하도록 썸네일 URL에 캐시 무효화 값을 붙인다. */
+function thumbSrc(url: string, bust?: number): string {
+  if (!bust) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}r=${bust}`;
+}
+
 function Card({
   photo,
   isSelected,
   onClick,
   onToggleSelect,
+  thumbBust,
+  onThumbError,
 }: {
   photo: PhotoSummary;
   isSelected: boolean;
   onClick: () => void;
   onToggleSelect: () => void;
+  thumbBust?: number;
+  onThumbError?: (id: number) => void;
 }) {
   const displayScore = photo.final_score ?? photo.score;
   const userOverride = photo.user_score !== null && photo.user_score !== undefined;
@@ -650,7 +747,13 @@ function Card({
       onClick={onClick}
       style={isSelected ? { borderColor: "var(--accent)", boxShadow: "0 0 0 2px var(--accent)" } : {}}
     >
-      <img src={photo.thumb_url} alt={`photo ${photo.id}`} className="thumb" loading="lazy" />
+      <img
+        src={thumbSrc(photo.thumb_url, thumbBust)}
+        alt={`photo ${photo.id}`}
+        className="thumb"
+        loading="lazy"
+        onError={() => onThumbError?.(photo.id)}
+      />
       <div
         onClick={(e) => {
           e.stopPropagation();
@@ -736,9 +839,13 @@ function Card({
 function ClusterCard({
   cluster,
   onClick,
+  thumbBust,
+  onThumbError,
 }: {
   cluster: ClusterItem;
   onClick: () => void;
+  thumbBust?: number;
+  onThumbError?: (id: number) => void;
 }) {
   const preview = cluster.members[0];
   return (
@@ -773,10 +880,11 @@ function ClusterCard({
       />
       <div style={{ position: "relative", zIndex: 1 }}>
         <img
-          src={preview.thumb_url}
+          src={thumbSrc(preview.thumb_url, thumbBust)}
           alt={`cluster ${cluster.cluster_id}`}
           className="thumb"
           loading="lazy"
+          onError={() => onThumbError?.(preview.id)}
         />
         <div
           style={{

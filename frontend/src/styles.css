@@ -375,3 +375,21 @@ input, select {
     transform: translateX(0);
   }
 }
+
+/* 썸네일 깨짐 안내 배너 (원본을 찾지 못함 → NAS 재스캔) */
+.thumb-warning {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 12px 20px 0;
+  padding: 10px 14px;
+  background: rgba(181, 156, 79, 0.12);
+  border: 1px solid var(--score-3);
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 13px;
+}
+.thumb-warning span {
+  flex: 1 1 320px;
+}

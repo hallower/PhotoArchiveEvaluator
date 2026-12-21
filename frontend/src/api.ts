@@ -201,6 +201,7 @@ export interface ScanJob {
   changed: number;
   skipped: number;
   error: string | null;
+  folders?: string; // JSON: [{kind: "dsm" | "local" | "relocate", path}]
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -334,6 +335,12 @@ export const api = {
       request<{ queued: boolean; retried_jobs: number; started_scans: number }>(
         "POST",
         "/api/scan/retry-failed",
+      ),
+    // NAS 공유 폴더 루트 전체 재스캔 — 옮겨진 원본의 새 경로를 찾는다.
+    rescanNas: () =>
+      request<{ started: string[]; already_running: string[] }>(
+        "POST",
+        "/api/scan/rescan-nas",
       ),
   },
   portfolios: {
