@@ -280,7 +280,7 @@ def make_portfolio(
                 select(Photo.id).where(Photo.id.in_(body.photo_ids))
             )
         )
-        for pid in body.photo_ids:
+        for pid in dict.fromkeys(body.photo_ids):  # 여러 테마에 같은 사진이 걸려도 한 번만
             if pid in valid:
                 session.add(
                     PortfolioItem(

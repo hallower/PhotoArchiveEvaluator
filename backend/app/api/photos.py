@@ -303,7 +303,7 @@ def score_distribution(
     """
     aest_sub = (
         select(Evaluation.photo_id, func.max(Evaluation.id).label("eval_id"))
-        .where(Evaluation.model_id != "clip-prompt")
+        .where(Evaluation.model_id.notin_(("clip-prompt", "clip-documentary")))
         .group_by(Evaluation.photo_id)
         .subquery()
     )
@@ -633,6 +633,8 @@ def get_thumb(
         size = DEFAULT_THUMB_SIZE
 
     cache_path = settings.thumb_dir / f"{photo_id}_{size}.jpg"
+    if not cache_path.exists() and _undecodable_recently(photo_id):
+        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "source image cannot be decoded")
     if not cache_path.exists():
         # 같은 사진·크기를 동시에 요청하면 한 번만 만든다(나머지는 기다렸다가 캐시를 씀).
         with _THUMB_LOCKS[hash((photo_id, size)) % len(_THUMB_LOCKS)]:
@@ -645,6 +647,22 @@ def get_thumb(
 _THUMB_LOCKS = [threading.Lock() for _ in range(64)]
 # NAS 일시 오류(502·타임아웃·세션 갱신 순간 등)는 한 번 더 시도한다.
 _THUMB_SOURCE_ATTEMPTS = 2
+# 원본을 읽었지만 이미지로 열 수 없는 사진(손상·잘린 JPEG 등) — 다시 받아도 같으므로
+# 한동안 원본을 다시 내려받지 않고 바로 415.
+_UNDECODABLE_TTL = 30 * 60
+_undecodable: dict[int, float] = {}
+
+
+def _undecodable_recently(photo_id: int) -> bool:
+    t = _undecodable.get(photo_id)
+    return t is not None and time.monotonic() - t < _UNDECODABLE_TTL
+
+
+def _mark_undecodable(photo_id: int, exc: Exception) -> None:
+    if len(_undecodable) > 10_000:
+        _undecodable.clear()
+    _undecodable[photo_id] = time.monotonic()
+    log.warning("thumb: source of photo %d cannot be decoded: %s", photo_id, exc)
 
 
 def _build_thumb(session: Session, photo_id: int, size: int, cache_path: Path) -> None:
@@ -660,13 +678,17 @@ def _build_thumb(session: Session, photo_id: int, size: int, cache_path: Path) -
 
     src = None
     transient: Exception | None = None
+    undecodable: Exception | None = None
     for attempt in range(_THUMB_SOURCE_ATTEMPTS):
         transient = None
         for pp in paths:
             try:
-                src = _open_source_image(session, pp)
+                src = _open_source_image(session, pp, size)
                 break
             except FileNotFoundError:
+                continue
+            except _Undecodable as exc:
+                undecodable = exc  # 받았지만 이미지가 아니다 — 다시 받아도 같다
                 continue
             except Exception as exc:  # noqa: BLE001 — NAS/네트워크 일시 오류
                 transient = exc
@@ -686,6 +708,11 @@ def _build_thumb(session: Session, photo_id: int, size: int, cache_path: Path) -
                 "source temporarily unavailable",
                 headers={"Retry-After": "5"},
             )
+        if undecodable is not None:
+            _mark_undecodable(photo_id, undecodable)
+            raise HTTPException(
+                status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "source image cannot be decoded"
+            )
         raise HTTPException(status.HTTP_410_GONE, "source file missing")
 
     # 임시 파일에 쓴 뒤 교체 — 쓰는 도중의 빈/잘린 파일을 다른 요청이 내보내지 않게.
@@ -697,22 +724,40 @@ def _build_thumb(session: Session, photo_id: int, size: int, cache_path: Path) -
             img.thumbnail((size, size), Image.LANCZOS)
             img.save(tmp_path, "JPEG", quality=82, optimize=True)
         os.replace(tmp_path, cache_path)
-    except (UnidentifiedImageError, OSError) as exc:
-        log.warning("thumb generation failed for %d: %s", photo_id, exc)
-        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "thumb generation failed") from exc
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        # 헤더는 열렸지만 픽셀 디코딩에서 실패(잘린 파일 등) — 다시 받아도 같다.
+        _mark_undecodable(photo_id, exc)
+        raise HTTPException(
+            status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "source image cannot be decoded"
+        ) from exc
     finally:
         tmp_path.unlink(missing_ok=True)
 
 
-def _open_source_image(session: Session, pp: PhotoPath):
-    """원본 사진 바이트를 PIL Image로 연다 (로컬 / DSM 자동 분기)."""
+class _Undecodable(Exception):
+    """원본은 읽었지만 이미지로 디코딩할 수 없다 (손상·잘린 파일 등) — 일시 오류가 아님."""
+
+
+def _open_source_image(session: Session, pp: PhotoPath, size: int):
+    """원본을 읽어(로컬 / DSM) 디코딩된 PIL Image로 돌려준다.
+
+    읽기 실패(파일 없음, 네트워크)와 디코딩 실패를 구분한다 — 후자는 _Undecodable.
+    JPEG는 draft로 목표 크기에 가깝게 축소 디코딩해 큰 원본도 빠르고 메모리를 덜 쓴다.
+    """
     if pp.nas_id == "local":
         path = Path(pp.path)
         if not path.exists():
             raise FileNotFoundError(str(path))
-        return Image.open(path)
-    if pp.nas_id.startswith("dsm:"):
+        data = path.read_bytes()
+    elif pp.nas_id.startswith("dsm:"):
         with open_dsm_client(session) as client:
             data = client.download(pp.path)
-        return Image.open(io.BytesIO(data))
-    raise FileNotFoundError(f"unsupported nas_id: {pp.nas_id}")
+    else:
+        raise FileNotFoundError(f"unsupported nas_id: {pp.nas_id}")
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.draft("RGB", (size, size))
+        img.load()
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        raise _Undecodable(f"{type(exc).__name__}: {exc}") from exc
+    return img

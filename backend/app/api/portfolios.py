@@ -213,7 +213,10 @@ def _add_items(session: Session, portfolio_id: int, photo_ids: list[int]) -> int
         r[0]
         for r in session.execute(select(Photo.id).where(Photo.id.in_(photo_ids)))
     )
-    to_add = [pid for pid in photo_ids if pid in valid_ids and pid not in existing]
+    # 같은 id가 여러 번 와도 한 번만 (PortfolioItem 기본키 충돌로 500이 나던 문제)
+    to_add = [
+        pid for pid in dict.fromkeys(photo_ids) if pid in valid_ids and pid not in existing
+    ]
     for pid in to_add:
         session.add(
             PortfolioItem(
