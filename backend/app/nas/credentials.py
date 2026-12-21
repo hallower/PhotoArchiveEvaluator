@@ -35,8 +35,19 @@ class DSMConfig:
 
 
 def save_config(session: Session, config: DSMConfig, password: str) -> None:
-    """비밀번호는 키체인에, 나머지는 DB에 저장."""
+    """비밀번호는 키체인에, 나머지는 DB에 저장.
+
+    NAS 계정(사용자 이름)이 바뀌면 이전 계정의 비밀번호·기기 토큰을 키체인에서 지운다
+    (쓰이지 않는 자격증명을 남기지 않게).
+    """
+    previous = load_config(session)
     keyring.set_password(KEYRING_SERVICE, config.username, password)
+    if previous is not None and previous.username != config.username:
+        try:
+            keyring.delete_password(KEYRING_SERVICE, previous.username)
+        except keyring.errors.PasswordDeleteError:
+            pass
+        clear_device_id(previous.username)
 
     payload = json.dumps(
         {

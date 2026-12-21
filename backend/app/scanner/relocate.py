@@ -28,7 +28,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..nas.dsm import DSMClient, DSMError, redact_sid
@@ -187,8 +187,10 @@ def relocate(session_factory: Callable[[], Session], client: DSMClient, walker: 
                 PhotoPath.id, PhotoPath.photo_id, PhotoPath.nas_id,
                 PhotoPath.path, PhotoPath.size_bytes, PhotoPath.mtime,
             ).where(
-                PhotoPath.nas_id.like("dsm:%"),
-                PhotoPath.path.like(root + "/%"),
+                # 이 NAS 계정의 경로만 — 다른 계정(nas_id)의 같은 경로와 섞이지 않게.
+                PhotoPath.nas_id == walker.nas_id,
+                # LIKE는 경로의 _ %를 와일드카드로 해석하므로 substr로 접두어 비교.
+                func.substr(PhotoPath.path, 1, len(root) + 1) == root + "/",
             )
         ).all()
     by_path: dict[str, _DBPath] = {r.path: _DBPath(*r) for r in rows}

@@ -83,6 +83,9 @@ def run_once(session_factory: Callable[[], Session]) -> int:
     now = time.time()
     with session_factory() as s:
         rows = s.execute(select(ScanJob).where(ScanJob.state == "failed")).scalars().all()
+    # 경로 복구(relocate) 잡은 사용자가 버튼으로 다시 시작한다 — 여기서 재시도하면 아무것도
+    # 시작하지 못한 채 30분마다 영원히 '재시도'만 반복했다.
+    rows = [j for j in rows if '"kind": "relocate"' not in (j.folders or "")]
 
     # folders payload 기준 dedup — 같은 폴더라면 첫 잡만 사용 (id 큰 순으로 보면 최신)
     by_folders: dict[str, ScanJob] = {}

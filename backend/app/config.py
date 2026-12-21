@@ -8,7 +8,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# backend/ 폴더. 데이터 위치의 기본값을 여기에 고정한다 — 실행 위치(cwd)에 따라 기본값이
+# 바뀌면, 다른 폴더에서 서버를 띄웠을 때 빈 DB와 새 session.key가 조용히 만들어진다.
+_BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 
 class Settings(BaseSettings):
@@ -24,9 +29,10 @@ class Settings(BaseSettings):
     port: int = 8765
     log_level: str = "INFO"
 
-    # 데이터 위치
-    data_dir: Path = Path("./data")
-    db_url: str = "sqlite:///./data/photo_archive.sqlite"
+    # 데이터 위치 (상대 경로는 backend/ 기준)
+    data_dir: Path = _BACKEND_DIR / "data"
+    db_url: str = ""
+    """비어 있으면 data_dir/photo_archive.sqlite."""
 
     # 세션 / 쿠키
     session_secret_env: str = ""
@@ -36,6 +42,14 @@ class Settings(BaseSettings):
     """HTTPS 배포 시 True. LAN HTTP 개발은 False(기본)."""
 
     cookie_max_age_days: int = 30
+
+    @model_validator(mode="after")
+    def _anchor_paths(self) -> "Settings":
+        if not self.data_dir.is_absolute():
+            self.data_dir = (_BACKEND_DIR / self.data_dir).resolve()
+        if not self.db_url:
+            self.db_url = f"sqlite:///{(self.data_dir / 'photo_archive.sqlite').as_posix()}"
+        return self
 
     @property
     def thumb_dir(self) -> Path:
