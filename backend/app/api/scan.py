@@ -6,9 +6,7 @@ Phase 1: 로컬 폴더만. DSM은 추후 별도 엔드포인트로 추가.
 
 from __future__ import annotations
 
-import json
 import threading
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -20,7 +18,7 @@ from sqlalchemy import select
 from ..auth.dependencies import require_auth
 from ..nas.credentials import load_config, load_device_id, load_password
 from ..scanner.dispatch import start_scans_for_job
-from ..scanner.relocate import relocate_and_rescan
+from ..scanner.relocate import start_relocate
 from ..scanner.dsm import DSMScanner
 from ..scanner.local import LocalScanner
 from ..storage.db import SessionLocal, get_session
@@ -141,12 +139,6 @@ def rescan_nas(session: Session = Depends(get_session)) -> dict:
     if not roots:
         raise HTTPException(status.HTTP_409_CONFLICT, "no NAS photos in library")
 
-    # 같은 루트가 이미 스캔 중이면 중복 시작하지 않는다 (오래된 running 잡은 무시).
-    recent = datetime.now(timezone.utc) - timedelta(hours=12)
-    running = session.execute(
-        select(ScanJob.folders).where(ScanJob.state == "running", ScanJob.started_at >= recent)
-    ).scalars().all()
-
     config = load_config(session)
     if config is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "NAS not configured")
@@ -155,20 +147,18 @@ def rescan_nas(session: Session = Depends(get_session)) -> dict:
         raise HTTPException(status.HTTP_409_CONFLICT, "NAS password missing")
     scanner = DSMScanner(SessionLocal, config, password, device_id=load_device_id(config.username))
 
-    started, already = [], []
+    started, already, job_ids = [], [], []
     for root in roots:
-        marker = json.dumps(root, ensure_ascii=False)  # '"/photo"' — 정확히 그 경로만
-        if any(marker in f for f in running):
+        # 이 프로세스에서 실제로 돌고 있는지로 판단한다. DB의 running 상태는 서버가 중간에
+        # 꺼지면 그대로 남아 있어(끊긴 잡) 믿을 수 없다.
+        job_id = start_relocate(SessionLocal, scanner, root)
+        if job_id is None:
             already.append(root)
             continue
-        threading.Thread(
-            target=relocate_and_rescan,
-            args=(SessionLocal, scanner, root),
-            daemon=True,
-            name=f"relocate-{root}",
-        ).start()
         started.append(root)
-    return {"started": started, "already_running": already}
+        job_ids.append(job_id)
+    # job_ids: 화면은 이 잡들만 직접 조회해 완료를 판단한다.
+    return {"started": started, "already_running": already, "job_ids": job_ids}
 
 
 class _BulkDeleteJobs(BaseModel):

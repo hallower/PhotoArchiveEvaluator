@@ -338,10 +338,11 @@ export const api = {
       ),
     // NAS 공유 폴더 루트 전체 재스캔 — 옮겨진 원본의 새 경로를 찾는다.
     rescanNas: () =>
-      request<{ started: string[]; already_running: string[] }>(
+      request<{ started: string[]; already_running: string[]; job_ids: number[] }>(
         "POST",
         "/api/scan/rescan-nas",
       ),
+    job: (id: number) => request<ScanJob>("GET", `/api/scan/jobs/${id}`),
   },
   portfolios: {
     list: () => request<PortfolioSummary[]>("GET", "/api/portfolios"),

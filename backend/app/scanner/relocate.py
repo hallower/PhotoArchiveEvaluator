@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import posixpath
+import threading
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -235,23 +236,76 @@ def relocate(session_factory: Callable[[], Session], client: DSMClient, walker: 
     return res
 
 
-def relocate_and_rescan(session_factory: Callable[[], Session], scanner: DSMScanner, root: str) -> None:
-    """백그라운드 스레드 진입점. ScanJob으로 진행 상황을 남긴다."""
+_RELOCATE_MARKER = '"kind": "relocate"'
+
+
+def recover_interrupted(session_factory: Callable[[], Session]) -> int:
+    """서버 시작 시: 이전 프로세스에서 끊긴 경로 복구 잡(running)을 interrupted로 표시.
+
+    스레드는 프로세스와 함께 사라지므로 시작 시점의 running relocate 잡은 모두 끊긴 것이다.
+    그대로 두면 화면이 '진행 중'으로 남는다. failed가 아니라 interrupted로 두어 재시도
+    스케줄러가 자동으로 다시 돌리지 않게 한다 (사용자가 버튼으로 다시 시작).
+    일반 스캔 잡은 건드리지 않는다 — 자동 재스캔 조건에 영향을 주기 때문.
+    """
+    with session_factory() as s:
+        jobs = s.execute(
+            select(ScanJob).where(
+                ScanJob.state == "running",
+                ScanJob.folders.contains(_RELOCATE_MARKER),
+            )
+        ).scalars().all()
+        for j in jobs:
+            j.state = "interrupted"
+            j.finished_at = _utc_now()
+            j.error = "서버 재시작으로 중단됨 — [옮겨진 폴더 찾기]로 다시 시작하세요"
+        s.commit()
+        return len(jobs)
+
+
+def start_relocate(
+    session_factory: Callable[[], Session], scanner: DSMScanner, root: str
+) -> int | None:
+    """경로 복구를 시작하고 ScanJob id를 돌려준다. 이미 돌고 있으면 None.
+
+    자리 확보와 잡 생성은 호출 스레드에서 바로 한다 — 버튼을 두 번 눌러도 하나만 돌고,
+    호출자는 받은 id로 완료 여부를 직접 확인할 수 있다.
+    """
     root = "/" + root.strip("/")
     key = (scanner.nas_id, f"relocate:{root}")
     with _ACTIVE_GUARD:
-        if key in _ACTIVE_SCANS:
-            log.info("relocate already running: %s", root)
-            return
+        if key in _ACTIVE_SCANS or (scanner.nas_id, root) in _ACTIVE_SCANS:
+            return None
         _ACTIVE_SCANS.add(key)
 
-    folders = json.dumps([{"kind": "relocate", "path": root}], ensure_ascii=False)
-    with session_factory() as s:
-        job = ScanJob(state="running", folders=folders)
-        s.add(job)
-        s.commit()
-        job_id = job.id
+    try:
+        folders = json.dumps([{"kind": "relocate", "path": root}], ensure_ascii=False)
+        with session_factory() as s:
+            job = ScanJob(state="running", folders=folders)
+            s.add(job)
+            s.commit()
+            job_id = job.id
+        threading.Thread(
+            target=_run_relocate,
+            args=(session_factory, scanner, root, key, job_id),
+            daemon=True,
+            name=f"relocate-{root}",
+        ).start()
+    except BaseException:
+        with _ACTIVE_GUARD:
+            _ACTIVE_SCANS.discard(key)
+        raise
+    return job_id
 
+
+def _run_relocate(
+    session_factory: Callable[[], Session],
+    scanner: DSMScanner,
+    root: str,
+    key: tuple[str, str],
+    job_id: int,
+) -> None:
+    """백그라운드 스레드 본체. 결과를 ScanJob에 남기고 끝나면 자리를 비운다."""
+    log.info("relocate start: root=%s job_id=%d", root, job_id)
     try:
         # 다른 DSM 스캔과 같은 host 락 — 동시에 NAS를 두드리지 않게.
         with _get_host_lock(_host_label(scanner._config.base_url)):

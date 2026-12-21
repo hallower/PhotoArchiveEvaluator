@@ -55,7 +55,9 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
   const [brokenDismissed, setBrokenDismissed] = useState(false);
   const [rescanState, setRescanState] = useState<"idle" | "starting" | "running">("idle");
   const [thumbBust, setThumbBust] = useState(0);
-  const rescanJobsBaseline = useRef<Set<number> | null>(null);
+  // 진행 중인 경로 복구(relocate) 잡 id — 이 잡들만 직접 조회해 완료를 판단한다.
+  // (relocate 잡은 후속 스캔까지 모두 끝난 뒤에 done이 된다.)
+  const rescanJobIds = useRef<number[] | null>(null);
   const reportBrokenThumb = useCallback((id: number) => {
     setBrokenThumbs((cur) => (cur.has(id) ? cur : new Set(cur).add(id)));
   }, []);
@@ -186,23 +188,48 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
     }
     setQueue(q);
 
-    // 재스캔 완료 감지: 버튼을 누른 뒤 생긴 스캔 잡이 모두 끝나면 썸네일을 다시 요청.
-    const baseline = rescanJobsBaseline.current;
-    if (baseline) {
-      const fresh = jobs.filter((j) => !baseline.has(j.id));
-      if (fresh.length > 0 && fresh.every((j) => j.state !== "running" && j.state !== "pending")) {
-        rescanJobsBaseline.current = null;
+    // 새로고침 후 첫 폴링: 진행 중인 경로 복구가 있으면 배너의 '진행 중' 상태를 되살린다.
+    // 후속 스캔 잡이 많으면 최근 목록에서 밀려날 수 있어 running 잡만 따로 조회한다.
+    if (!pollReady.current && !rescanJobIds.current) {
+      try {
+        const running = await api.scan.jobs({ state: "running", limit: 100 });
+        const ids = running
+          .filter((j) => (j.folders ?? "").includes('"relocate"'))
+          .map((j) => j.id);
+        if (ids.length > 0) {
+          rescanJobIds.current = ids;
+          setRescanState("running");
+        }
+      } catch {
+        /* 무시 */
+      }
+    }
+
+    // 경로 복구 완료 감지: 추적 중인 relocate 잡이 모두 끝나면 썸네일을 다시 요청.
+    const trackIds = rescanJobIds.current;
+    if (trackIds && trackIds.length > 0) {
+      let tracked: ScanJob[] | null = null;
+      try {
+        tracked = await Promise.all(trackIds.map((id) => api.scan.job(id)));
+      } catch {
+        tracked = null; // 다음 폴링에서 다시 시도
+      }
+      if (tracked && tracked.every((j) => j.state !== "running" && j.state !== "pending")) {
+        rescanJobIds.current = null;
         setRescanState("idle");
         setBrokenThumbs(new Set());
         setBrokenDismissed(false);
         setThumbBust(Date.now());
-        const failed = fresh.filter((j) => j.state === "failed").length;
         // relocate 잡: changed = 다시 연결한 파일 수, skipped = 이름으로 찾지 못한 폴더 수
-        const relocJobs = fresh.filter((j) => (j.folders ?? "").includes('"relocate"'));
-        const relinked = relocJobs.reduce((n, j) => n + j.changed, 0);
-        const notFound = relocJobs.reduce((n, j) => n + j.skipped, 0);
-        if (failed > 0) {
-          pushToast(`⚠️ 경로 복구가 끝났지만 ${failed}건 실패했습니다 — 스캔 기록을 확인하세요`, "scan");
+        const relinked = tracked.reduce((n, j) => n + j.changed, 0);
+        const notFound = tracked.reduce((n, j) => n + j.skipped, 0);
+        const bad = tracked.filter((j) => j.state !== "done");
+        if (bad.length > 0) {
+          pushToast(
+            `⚠️ 경로 복구가 완료되지 않았습니다 (${bad.map((j) => j.state).join(", ")}) — ` +
+              (bad[0].error ?? "스캔 기록을 확인하세요"),
+            "scan",
+          );
         } else {
           pushToast(
             `🔄 옮겨진 사진 ${relinked}장을 새 위치에 다시 연결했습니다` +
@@ -295,22 +322,31 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
   const triggerRescanNas = async () => {
     setRescanState("starting");
     try {
-      // 이미 끝난 스캔 잡을 기준선으로 — 진행 중이던 잡과 새로 생긴 잡이 모두 끝나면 완료.
-      const before = await api.scan.jobs({ limit: 50 });
-      rescanJobsBaseline.current = new Set(
-        before.filter((j) => j.state !== "running" && j.state !== "pending").map((j) => j.id),
-      );
       const res = await api.scan.rescanNas();
-      if (res.started.length === 0 && res.already_running.length > 0) {
-        pushToast(`이미 경로 복구 중입니다 (${res.already_running.join(", ")})`, "scan");
-      } else {
+      let ids = res.job_ids;
+      if (ids.length > 0) {
         pushToast(`🔍 옮겨진 폴더 찾는 중 (${res.started.join(", ")}) — 몇 분 걸릴 수 있습니다`, "scan");
+      } else {
+        // 이미 돌고 있음 — 진행 중인 경로 복구 잡을 찾아 그 완료를 기다린다.
+        const running = await api.scan.jobs({ state: "running", limit: 100 });
+        ids = running.filter((j) => (j.folders ?? "").includes('"relocate"')).map((j) => j.id);
+        pushToast(
+          ids.length > 0
+            ? `이미 경로 복구 중입니다 (${res.already_running.join(", ")})`
+            : `같은 폴더의 다른 스캔이 진행 중입니다 (${res.already_running.join(", ")}) — 끝난 뒤 다시 시도하세요`,
+          "scan",
+        );
       }
-      setRescanState("running");
+      if (ids.length > 0) {
+        rescanJobIds.current = ids;
+        setRescanState("running");
+      } else {
+        setRescanState("idle");
+      }
     } catch (e) {
-      rescanJobsBaseline.current = null;
+      rescanJobIds.current = null;
       setRescanState("idle");
-      alert(`재스캔 시작 실패: ${e instanceof Error ? e.message : e}`);
+      alert(`경로 복구 시작 실패: ${e instanceof Error ? e.message : e}`);
     }
   };
 
