@@ -5,6 +5,10 @@
 - 재임베딩 과도기: 현재 모델(SigLIP 2) 임베딩이 있는 사진은 그 점수로, 없는 사진은 이전
   모델(CLIP) 점수로 순위를 매긴다. 두 모델은 cosine 분포가 달라 모델별로 표준화(z-score)한
   뒤 합친다. 재임베딩이 끝나면 이전 모델 쪽은 비어 단일 모델 검색이 된다.
+- 활성(active) 사진만 대상으로 한다. 원본이 사라진(missing) 사진은 행렬에 싣지 않고,
+  캐시가 갱신되기 전에 상태가 바뀐 사진은 결과를 돌려주기 직전에 한 번 더 거른다.
+- 캐시 갱신은 새 _Matrix를 만들어 통째로 바꾼다 — 검색 중인 다른 스레드가 길이가 다른
+  ids/mat 조합을 보지 않게.
 """
 
 from __future__ import annotations
@@ -17,13 +21,13 @@ import numpy as np
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..storage.models import Embedding
+from ..storage.models import Embedding, Photo
 from .embedding_models import ACTIVE, LEGACY, EmbedSpec, load_model
 
 _FULL_RELOAD_SEC = 600
 
 
-@dataclass
+@dataclass(frozen=True)
 class _Matrix:
     ids: np.ndarray  # (N,) int64 photo_id
     mat: np.ndarray  # (N, D) float16
@@ -38,7 +42,9 @@ _lock = threading.Lock()
 def _load(session: Session, spec: EmbedSpec, after_row_id: int = 0):
     rows = session.execute(
         select(Embedding.id, Embedding.photo_id, Embedding.vector)
+        .join(Photo, Photo.id == Embedding.photo_id)
         .where(
+            Photo.state == "active",
             Embedding.model_id == spec.model_id,
             Embedding.model_version == spec.model_version,
             Embedding.id > after_row_id,
@@ -66,9 +72,13 @@ def _matrix(session: Session, spec: EmbedSpec) -> _Matrix | None:
             return cur
         got = _load(session, spec, after_row_id=cur.max_row_id)
         if got is not None:
-            cur.ids = np.concatenate([cur.ids, got[0]])
-            cur.mat = np.concatenate([cur.mat, got[1]])
-            cur.max_row_id = got[2]
+            cur = _Matrix(
+                ids=np.concatenate([cur.ids, got[0]]),
+                mat=np.concatenate([cur.mat, got[1]]),
+                max_row_id=got[2],
+                loaded_at=cur.loaded_at,
+            )
+            _cache[spec.key] = cur
         return cur
 
 
@@ -90,7 +100,36 @@ def _zscore(x: np.ndarray) -> np.ndarray:
 
 
 def search(session: Session, text: str, limit: int) -> list[tuple[int, float]]:
-    """텍스트와 가장 가까운 사진 (photo_id, cosine) — cosine은 그 사진이 쓴 모델 기준."""
+    """텍스트와 가장 가까운 활성 사진 (photo_id, cosine) — cosine은 그 사진이 쓴 모델 기준."""
+    ranked = _rank(session, text, top=limit * 4 + 500)
+    out: list[tuple[int, float]] = []
+    # 캐시가 갱신되기 전에 missing이 된 사진을 거른다. 대부분 첫 묶음에서 끝난다.
+    step = max(limit * 2, 50)
+    for start in range(0, len(ranked), step):
+        chunk = ranked[start : start + step]
+        alive = set(
+            session.execute(
+                select(Photo.id).where(
+                    Photo.id.in_([pid for pid, _ in chunk]), Photo.state == "active"
+                )
+            ).scalars()
+        )
+        out.extend(h for h in chunk if h[0] in alive)
+        if len(out) >= limit:
+            break
+    return out[:limit]
+
+
+def _top(key: np.ndarray, top: int) -> np.ndarray:
+    """key 내림차순 상위 top개의 인덱스 (정렬됨)."""
+    if top >= len(key):
+        return np.argsort(-key)
+    idx = np.argpartition(-key, top)[:top]
+    return idx[np.argsort(-key[idx])]
+
+
+def _rank(session: Session, text: str, top: int) -> list[tuple[int, float]]:
+    """유사도 상위 top개 후보 (photo_id, cosine)."""
     active = _matrix(session, ACTIVE)
     legacy = _matrix(session, LEGACY)
 
@@ -111,11 +150,11 @@ def search(session: Session, text: str, limit: int) -> list[tuple[int, float]]:
 
     if len(parts) == 1:
         ids, sims = parts[0]
-        order = np.argsort(-sims)[:limit]
+        order = _top(sims, top)
         return [(int(ids[i]), float(sims[i])) for i in order]
 
     ids = np.concatenate([p[0] for p in parts])
     sims = np.concatenate([p[1] for p in parts])
     rank_key = np.concatenate([_zscore(p[1]) for p in parts])
-    order = np.argsort(-rank_key)[:limit]
+    order = _top(rank_key, top)
     return [(int(ids[i]), float(sims[i])) for i in order]

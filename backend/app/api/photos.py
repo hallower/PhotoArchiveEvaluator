@@ -598,7 +598,7 @@ def find_similar(
     target_int = int(target.phash, 16)
     rows = session.execute(
         select(Photo.id, Photo.phash, Photo.taken_at, Photo.camera_model)
-        .where(Photo.phash.is_not(None), Photo.id != photo_id)
+        .where(Photo.phash.is_not(None), Photo.id != photo_id, Photo.state == "active")
     ).all()
     scored: list[tuple[int, int, str | None, str | None]] = []
     for pid, phash, taken_at, camera in rows:
