@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from ..ai.embedding_models import ACTIVE, LEGACY
 from ..config import settings
-from ..nas.dsm import DSMError
+from ..nas.dsm import DSMError, ThumbnailUnavailable
 from ..nas.session import get_shared_client
 from ..settings_store import get, get_documentary_prompt, get_eval_prompt, set_value
 from ..storage.models import Embedding, Evaluation, Photo, PhotoPath
@@ -211,6 +211,8 @@ def _read_small(worker: EvaluatorWorker, session: Session, photo_id: int) -> byt
                     with _nas_thumb_lock:
                         _nas_thumb_failures = 0
                     return data
+                except ThumbnailUnavailable:
+                    pass  # 이 사진만 썸네일이 없다 — 원본으로. NAS 썸네일 자체는 정상이니 실패로 세지 않는다.
                 except DSMError as exc:
                     if exc.category == "auth":
                         raise

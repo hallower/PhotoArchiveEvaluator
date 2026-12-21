@@ -119,6 +119,13 @@ class DSMError(Exception):
         super().__init__(f"DSM[{category}] {code}: {message}")
 
 
+class ThumbnailUnavailable(Exception):
+    """NAS에 해당 파일의 썸네일이 없다(HTTP 404). 원본을 대신 읽으면 된다."""
+
+    def __init__(self, path: str):
+        super().__init__(f"NAS has no thumbnail for {path}")
+
+
 class DSMClient:
     def __init__(
         self,
@@ -403,7 +410,11 @@ class DSMClient:
         resp = self._client.get(f"{self.base_url}/webapi/entry.cgi", params=params)
         if resp.status_code == 502 and not self._path_exists(path):
             raise FileNotFoundError(f"NAS file missing (moved or deleted?): {path}")
-        resp.raise_for_status()
+        if resp.status_code == 404:
+            # 파일은 있지만 NAS가 이 사진의 썸네일을 만들어 두지 않은 경우(색인 안 된 폴더 등).
+            raise ThumbnailUnavailable(path)
+        if resp.status_code >= 400:
+            raise DSMError(-resp.status_code)
         ctype = resp.headers.get("content-type", "").lower()
         if "json" in ctype:
             try:
