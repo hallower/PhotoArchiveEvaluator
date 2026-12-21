@@ -4,6 +4,7 @@ import {
   type AppSettings,
   type BackupRecord,
   type ExternalModel,
+  type ReembedStatus,
   type ScanJob,
 } from "../api";
 
@@ -230,10 +231,12 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
           </span>
         </Section>
 
+        <ReembedSection />
+
         <Section title="평가 prompt">
           <p style={{ color: "var(--text-dim)", fontSize: 12, margin: "0 0 8px 0" }}>
-            CLIP이 이 prompt와 사진을 비교해 0–100점을 부여합니다. 영어로 쓰는 게
-            정확합니다. 저장 시 기존 임베딩으로 즉시 재평가됩니다.
+            SigLIP 2(재임베딩 전 사진은 CLIP)가 이 prompt와 사진을 비교해 0–100점을
+            부여합니다. 영어로 쓰는 게 정확합니다. 저장 시 기존 임베딩으로 즉시 재평가됩니다.
           </p>
           <textarea
             value={s.eval_prompt}
@@ -465,6 +468,76 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
         )}
       </div>
     </div>
+  );
+}
+
+function ReembedSection() {
+  const [st, setSt] = useState<ReembedStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    const load = () =>
+      api.eval
+        .reembed()
+        .then((r) => alive && setSt(r))
+        .catch(() => {});
+    load();
+    const t = setInterval(load, 10_000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, []);
+
+  if (!st) return null;
+  const total = st.done + st.remaining;
+  const pct = total > 0 ? Math.floor((st.done / total) * 100) : 100;
+
+  const toggle = async () => {
+    setBusy(true);
+    try {
+      setSt(await api.eval.setReembed(!st.enabled));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Section title="AI 모델 업그레이드 (SigLIP 2 재임베딩)">
+      <p style={{ color: "var(--text-dim)", fontSize: 12, margin: "0 0 8px 0" }}>
+        분류·태그·검색 모델을 CLIP에서 SigLIP 2로 바꿨습니다. 한국어 검색이 됩니다. 기존
+        사진은 평가 큐가 비어 있을 때 백그라운드에서 NAS 썸네일로 다시 임베딩합니다. 끝나기
+        전까지 아직 안 된 사진은 이전 모델로 검색·점수가 계산됩니다.
+      </p>
+      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <div
+          style={{
+            flex: 1,
+            height: 8,
+            background: "var(--border)",
+            borderRadius: 4,
+            overflow: "hidden",
+          }}
+        >
+          <div style={{ width: `${pct}%`, height: "100%", background: "var(--accent)" }} />
+        </div>
+        <span style={{ fontSize: 12, minWidth: 170 }}>
+          {st.done.toLocaleString()} / {total.toLocaleString()} ({pct}%)
+          {st.remaining === 0 ? " 완료" : ""}
+        </span>
+        {st.remaining > 0 && (
+          <button className="ghost" disabled={busy} onClick={toggle}>
+            {st.enabled ? "일시정지" : "재개"}
+          </button>
+        )}
+      </div>
+      {st.failed_this_run > 0 && (
+        <span style={{ color: "var(--text-dim)", fontSize: 11 }}>
+          원본을 읽지 못해 건너뛴 사진 {st.failed_this_run.toLocaleString()}장 (서버 재시작 시 다시 시도)
+        </span>
+      )}
+    </Section>
   );
 }
 

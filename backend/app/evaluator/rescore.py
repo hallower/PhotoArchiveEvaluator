@@ -17,98 +17,86 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..ai.embed import EmbeddingModel, cosine_similarity
+from ..ai.embedding_models import ACTIVE as ACTIVE_EMBED
+from ..ai.embedding_models import LEGACY as LEGACY_EMBED
+from ..ai.embedding_models import load_model as load_embed_model
 from ..ai.local.aesthetic import MODEL_ID as AESTHETIC_MODEL_ID
 from ..ai.local.aesthetic import normalize_raw as aesthetic_normalize
 from ..settings_store import get_documentary_prompt, get_eval_prompt
 from ..storage.models import Embedding, EvalJob, Evaluation, Photo
-from .worker import (
-    DOCUMENTARY_MODEL_ID,
-    DOCUMENTARY_MODEL_VERSION,
-    PROMPT_MODEL_ID,
-    PROMPT_MODEL_VERSION,
-    _prompt_score,
-    default_embed_model,
-)
+from .worker import DOCUMENTARY_MODEL_ID, PROMPT_MODEL_ID
 
 log = logging.getLogger(__name__)
 
 
+def _rescore_slot(
+    session_factory: Callable[[], Session],
+    prompt: str,
+    slot_model_id: str,
+    score_fn_name: str,
+) -> int:
+    """저장된 임베딩으로 한 점수 슬롯(prompt/documentary)을 재계산.
+
+    현재 모델(SigLIP 2) 임베딩이 있는 사진은 그것으로, 아직 이전 모델(CLIP) 임베딩만 있는
+    사진은 CLIP으로 계산한다 — 모델마다 변환식이 다르다(ai/embedding_models.py).
+    """
+    added = 0
+    done: set[int] = set()
+    for spec in (ACTIVE_EMBED, LEGACY_EMBED):
+        with session_factory() as s:
+            rows = s.execute(
+                select(Embedding.photo_id, Embedding.vector).where(
+                    Embedding.model_id == spec.model_id,
+                    Embedding.model_version == spec.model_version,
+                )
+            ).all()
+            rows = [r for r in rows if r[0] not in done]
+            if not rows:
+                continue
+            text_vec = load_embed_model(spec.model_id).embed_text(prompt).vector
+            score_fn = getattr(spec, score_fn_name)
+            for photo_id, vector in rows:
+                sim = cosine_similarity(vector, text_vec)
+                s.add(
+                    Evaluation(
+                        photo_id=photo_id,
+                        model_id=slot_model_id,
+                        model_version=spec.model_version,
+                        ai_score=score_fn(sim),
+                        raw_score=sim,
+                        raw_response=json.dumps({"prompt": prompt}, ensure_ascii=False),
+                    )
+                )
+                done.add(photo_id)
+                added += 1
+            s.commit()
+    return added
+
+
 def rescore_prompt(
     session_factory: Callable[[], Session],
-    embed_model: EmbeddingModel | None = None,
+    embed_model: EmbeddingModel | None = None,  # noqa: ARG001 — 호환용 (모델은 임베딩별로 고름)
 ) -> int:
     """모든 photo에 대해 prompt 점수를 재계산. 추가된 evaluations 행 수 반환."""
-    model = embed_model or default_embed_model()
-
     with session_factory() as s:
         prompt = get_eval_prompt(s)
-    text_vec = model.embed_text(prompt).vector
-
-    added = 0
-    with session_factory() as s:
-        rows = s.execute(
-            select(Embedding).where(
-                Embedding.model_id == "clip",
-                Embedding.model_version == "vit-l-14",
-            )
-        ).scalars().all()
-        for emb in rows:
-            sim = cosine_similarity(emb.vector, text_vec)
-            score = _prompt_score(sim)
-            s.add(
-                Evaluation(
-                    photo_id=emb.photo_id,
-                    model_id=PROMPT_MODEL_ID,
-                    model_version=PROMPT_MODEL_VERSION,
-                    ai_score=score,
-                    raw_score=sim,
-                    raw_response=json.dumps({"prompt": prompt}, ensure_ascii=False),
-                )
-            )
-            added += 1
-        s.commit()
+    added = _rescore_slot(session_factory, prompt, PROMPT_MODEL_ID, "prompt_score")
     log.info("prompt rescore: added=%d evaluations", added)
     return added
 
 
 def rescore_documentary(
     session_factory: Callable[[], Session],
-    embed_model: EmbeddingModel | None = None,
+    embed_model: EmbeddingModel | None = None,  # noqa: ARG001 — 호환용
 ) -> int:
-    """저장된 image embedding으로 documentary 점수만 재계산. CLIP forward 1회 (text)만.
+    """저장된 image embedding으로 documentary 점수만 재계산 (텍스트 임베딩만 새로 계산).
 
     임베딩이 없는 사진은 처리할 수 없다. 그런 사진까지 커버하려면
     `ensure_documentary_coverage()`를 사용.
     """
-    model = embed_model or default_embed_model()
-
     with session_factory() as s:
         prompt = get_documentary_prompt(s)
-    text_vec = model.embed_text(prompt).vector
-
-    added = 0
-    with session_factory() as s:
-        rows = s.execute(
-            select(Embedding).where(
-                Embedding.model_id == "clip",
-                Embedding.model_version == "vit-l-14",
-            )
-        ).scalars().all()
-        for emb in rows:
-            sim = cosine_similarity(emb.vector, text_vec)
-            score = _prompt_score(sim)
-            s.add(
-                Evaluation(
-                    photo_id=emb.photo_id,
-                    model_id=DOCUMENTARY_MODEL_ID,
-                    model_version=DOCUMENTARY_MODEL_VERSION,
-                    ai_score=score,
-                    raw_score=sim,
-                    raw_response=json.dumps({"prompt": prompt}, ensure_ascii=False),
-                )
-            )
-            added += 1
-        s.commit()
+    added = _rescore_slot(session_factory, prompt, DOCUMENTARY_MODEL_ID, "doc_score")
     log.info("documentary rescore: added=%d evaluations", added)
     return added
 
@@ -139,8 +127,7 @@ def ensure_documentary_coverage(
     with session_factory() as s:
         # 임베딩이 없는 active photos
         embed_subq = select(Embedding.photo_id).where(
-            Embedding.model_id == "clip",
-            Embedding.model_version == "vit-l-14",
+            Embedding.model_id.in_((ACTIVE_EMBED.model_id, LEGACY_EMBED.model_id))
         )
         no_embed_ids: list[int] = list(
             s.execute(

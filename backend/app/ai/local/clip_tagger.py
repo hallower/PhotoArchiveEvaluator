@@ -59,8 +59,9 @@ TAG_VOCABULARY: tuple[str, ...] = (
 
 
 class CLIPTagger:
+    """임베딩 모델(CLIP/SigLIP 2) zero-shot 태거. 태그 이름은 어휘 그대로 저장된다."""
+
     model_id: str = MODEL_ID
-    model_version: str = MODEL_VERSION
 
     def __init__(
         self,
@@ -68,19 +69,23 @@ class CLIPTagger:
         vocabulary: tuple[str, ...] = TAG_VOCABULARY,
         threshold: float = 0.20,
         top_k: int = 8,
+        template: str = "{}",
     ) -> None:
         self._embed = embed_model
         self._vocab = vocabulary
         self._threshold = threshold
         self._top_k = top_k
+        self.model_version = getattr(embed_model, "model_version", MODEL_VERSION)
 
         # 텍스트 임베딩을 1회 미리 계산하고 stack
         log.info("precomputing %d tag embeddings...", len(vocabulary))
-        vectors = []
-        for term in vocabulary:
-            r = embed_model.embed_text(term)
-            vectors.append(np.frombuffer(r.vector, dtype=np.float32))
-        self._tag_matrix = np.stack(vectors)  # (N, dim)
+        texts = [template.format(term) for term in vocabulary]
+        if hasattr(embed_model, "embed_texts"):
+            self._tag_matrix = embed_model.embed_texts(texts)  # (N, dim)
+        else:
+            self._tag_matrix = np.stack(
+                [np.frombuffer(embed_model.embed_text(t).vector, dtype=np.float32) for t in texts]
+            )
 
     def tag_from_embedding(self, image_vector: bytes) -> TagResult:
         """이미지 임베딩 bytes만으로 태그 — 추가 CLIP forward 없음."""

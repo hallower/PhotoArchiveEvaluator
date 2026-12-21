@@ -383,6 +383,44 @@ class DSMClient:
                 raise DSMError(code)
         return resp.content
 
+    def thumbnail(self, path: str, size: str = "large") -> bytes:
+        """FileStation이 만든 썸네일(small/medium/large/original). 원본보다 훨씬 작다.
+
+        이미지가 아니거나 썸네일을 만들 수 없으면 DSMError. 응답이 이미지가 아니어도 DSMError.
+        """
+        return self._thumbnail_attempt(path, size, allow_relogin=True)
+
+    def _thumbnail_attempt(self, path: str, size: str, allow_relogin: bool) -> bytes:
+        sid_at_call = self._sid
+        params = {
+            "api": "SYNO.FileStation.Thumb",
+            "version": "2",
+            "method": "get",
+            "path": path,
+            "size": size,
+            "_sid": sid_at_call,
+        }
+        resp = self._client.get(f"{self.base_url}/webapi/entry.cgi", params=params)
+        if resp.status_code == 502 and not self._path_exists(path):
+            raise FileNotFoundError(f"NAS file missing (moved or deleted?): {path}")
+        resp.raise_for_status()
+        ctype = resp.headers.get("content-type", "").lower()
+        if "json" in ctype:
+            try:
+                data = resp.json()
+            except ValueError:
+                raise DSMError(-1) from None
+            code = data.get("error", {}).get("code", -1)
+            if allow_relogin and code in _SID_INVALID_CODES:
+                self._relogin(sid_at_call)
+                return self._thumbnail_attempt(path, size, allow_relogin=False)
+            if code == _FS_NO_SUCH_FILE:
+                raise FileNotFoundError(f"NAS file missing (moved or deleted?): {path}")
+            raise DSMError(code)
+        if not ctype.startswith("image/"):
+            raise DSMError(-1)
+        return resp.content
+
     def _path_exists(self, path: str) -> bool:
         """getinfo로 존재 확인. 판단할 수 없으면(다른 오류) True — 없다고 단정하지 않는다."""
         try:

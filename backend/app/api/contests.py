@@ -22,7 +22,6 @@ import json
 import logging
 from datetime import datetime, timezone
 
-import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
@@ -37,7 +36,7 @@ from ..settings_store import (
     get_external_default_model,
 )
 from ..storage.db import get_session
-from ..storage.models import Contest, Embedding, Photo, Portfolio, PortfolioItem
+from ..storage.models import Contest, Photo, Portfolio, PortfolioItem
 
 log = logging.getLogger(__name__)
 
@@ -164,31 +163,19 @@ def get_matches(
     if not themes:
         return {"contest": _serialize(c), "matches": [], "note": "no themes"}
 
-    rows = session.execute(
-        select(Embedding.photo_id, Embedding.vector).where(
-            Embedding.model_id == "clip", Embedding.model_version == "vit-l-14"
-        )
-    ).all()
-    if not rows:
-        return {"contest": _serialize(c), "matches": [], "note": "no embeddings"}
+    from ..ai.vector_search import search as vector_search
 
-    photo_ids = np.array([r[0] for r in rows])
-    matrix = np.stack([np.frombuffer(r[1], dtype=np.float32) for r in rows])
-
-    from ..evaluator.worker import default_embed_model
-
-    embed = default_embed_model()
     matches_by_theme: list[dict] = []
     for theme in themes:
         theme_str = theme.strip()
         if not theme_str:
             continue
-        text_vec = np.frombuffer(embed.embed_text(theme_str).vector, dtype=np.float32)
-        sims = matrix @ text_vec
-        top_idx = np.argsort(-sims)[:top_n]
+        hits = vector_search(session, theme_str, top_n)
+        if not hits:
+            return {"contest": _serialize(c), "matches": [], "note": "no embeddings"}
         # photo 메타 hydrate
-        ids = [int(photo_ids[i]) for i in top_idx]
-        sim_vals = [float(sims[i]) for i in top_idx]
+        ids = [pid for pid, _ in hits]
+        sim_vals = [sim for _, sim in hits]
         photos_by_id = {
             p.id: p
             for p in session.execute(select(Photo).where(Photo.id.in_(ids))).scalars().all()

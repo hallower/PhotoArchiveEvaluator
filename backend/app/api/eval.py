@@ -2,6 +2,8 @@
 
 GET  /api/eval/queue         — 상태별 카운트(pending/in_progress/done/failed)
 POST /api/eval/process       — 백그라운드 워커 1회 트리거
+GET  /api/eval/reembed       — SigLIP 2 재임베딩 진행 상황
+PUT  /api/eval/reembed       — 재임베딩 일시정지/재개
 """
 
 from __future__ import annotations
@@ -143,3 +145,24 @@ def trigger_rescore_documentary() -> dict:
     )
     thread.start()
     return {"queued": True}
+
+
+class _ReembedToggle(BaseModel):
+    enabled: bool
+
+
+@router.get("/reembed")
+def get_reembed_status(session: Session = Depends(get_session)) -> dict:
+    """새 임베딩 모델(SigLIP 2) 재임베딩 진행 상황."""
+    from ..evaluator import reembed
+
+    return reembed.status(session)
+
+
+@router.put("/reembed")
+def put_reembed(body: _ReembedToggle, session: Session = Depends(get_session)) -> dict:
+    """재임베딩 일시정지/재개. 평가 큐가 빌 때만 돌기 때문에 새 사진 평가는 막지 않는다."""
+    from ..evaluator import reembed
+
+    reembed.set_enabled(session, body.enabled)
+    return reembed.status(session)

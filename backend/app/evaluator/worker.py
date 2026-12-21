@@ -25,6 +25,8 @@ from sqlalchemy.orm import Session
 
 from ..ai.base import CaptionModel, ScoreModel, TagModel
 from ..ai.embed import EmbeddingModel, cosine_similarity
+from ..ai.embedding_models import ACTIVE as ACTIVE_EMBED
+from ..ai.embedding_models import load_model as load_embed_model
 from ..nas.dsm import DSMError, redact_sid
 from ..nas.session import get_shared_client
 from ..settings_store import get_documentary_prompt, get_eval_prompt
@@ -52,12 +54,9 @@ def default_score_model() -> ScoreModel:
     return AestheticV25()
 
 
-@functools.cache
 def default_embed_model() -> EmbeddingModel:
-    """프로세스 1회 로드. CLIP ViT-L/14는 약 1.5GB VRAM."""
-    from ..ai.local.clip import CLIPLocal
-
-    return CLIPLocal()
+    """현재 임베딩 모델(SigLIP 2, ~2.1GB VRAM). 프로세스 1회 로드."""
+    return load_embed_model(ACTIVE_EMBED.model_id)
 
 
 @functools.cache
@@ -68,28 +67,40 @@ def default_caption_model() -> CaptionModel:
     return BlipCaption()
 
 
-@functools.cache
+_tag_model_lock = threading.Lock()
+
+
 def default_tag_model() -> TagModel:
-    """CLIP zero-shot 태거 (기존 CLIP 임베딩 모델 재사용)."""
+    """현재 임베딩 모델의 zero-shot 태거 (같은 이미지 임베딩 재사용).
+
+    워커 스레드들이 시작하자마자 동시에 부르므로 lock으로 1회만 만든다.
+    """
+    with _tag_model_lock:
+        return _build_tag_model()
+
+
+@functools.cache
+def _build_tag_model() -> TagModel:
     from ..ai.local.clip_tagger import CLIPTagger
 
-    return CLIPTagger(embed_model=default_embed_model())
+    return CLIPTagger(
+        embed_model=default_embed_model(),
+        threshold=ACTIVE_EMBED.tag_threshold,
+        template=ACTIVE_EMBED.tag_template,
+    )
 
 
+# model_id는 점수 슬롯 이름(화면·API가 이 이름으로 조회)이라 모델이 바뀌어도 유지하고,
+# 어떤 임베딩 모델로 계산했는지는 model_version에 남긴다.
 PROMPT_MODEL_ID = "clip-prompt"
-PROMPT_MODEL_VERSION = "vit-l-14"
+PROMPT_MODEL_VERSION = ACTIVE_EMBED.model_version
 DOCUMENTARY_MODEL_ID = "clip-documentary"
-DOCUMENTARY_MODEL_VERSION = "vit-l-14"
+DOCUMENTARY_MODEL_VERSION = ACTIVE_EMBED.model_version
 
 
 def _prompt_score(cosine_sim: float) -> float:
-    """CLIP cosine similarity → 0-100 normalized score.
-
-    실측 (137장 사용자 라이브러리, 미학 prompt) — sim 분포는 0.178~0.230에 집중.
-    선형 매핑: sim 0.16 → 0점, sim 0.26 → 100점. 일반 prompt 기준으로 라이브러리에서
-    상위 사진이 80+점에 도달할 수 있게 한다. prompt가 더 구체적이면 분포가 위로 이동.
-    """
-    return max(0.0, min(100.0, (cosine_sim - 0.16) * 1000.0))
+    """현재 임베딩 모델 기준 cosine → 0–100 (미학 prompt 슬롯). 공식은 embedding_models 참조."""
+    return ACTIVE_EMBED.prompt_score(cosine_sim)
 
 
 class EvaluatorWorker:
@@ -211,7 +222,7 @@ class EvaluatorWorker:
             doc_prompt_text = get_documentary_prompt(session)
             doc_text_vec = self._prompt_text_vector(doc_prompt_text)
             doc_sim = cosine_similarity(image_emb.vector, doc_text_vec)
-            doc_score = _prompt_score(doc_sim)
+            doc_score = ACTIVE_EMBED.doc_score(doc_sim)
             # 태그는 이미 만들어둔 image embedding으로 cosine — 추가 GPU 호출 없음
             tag_result = self.tagger.tag_from_embedding(image_emb.vector)
         except DSMError as exc:

@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from ..nas.dsm import DSMError
 from ..settings_store import get_max_workers
 from ..storage.db import SessionLocal
+from . import reembed
 from .worker import EvaluatorWorker
 
 log = logging.getLogger(__name__)
@@ -75,6 +76,10 @@ def _thread_loop(worker: EvaluatorWorker, session_factory: Callable[[], Session]
         try:
             with session_factory() as s:
                 got = worker._process_one(s)
+            if not got:
+                # 평가 큐가 비었을 때만 기존 사진을 새 임베딩 모델로 재임베딩
+                with session_factory() as s:
+                    got = reembed.process_one(worker, s)
         except DSMError as exc:
             if exc.category != "auth":
                 log.exception("evaluator iteration failed")

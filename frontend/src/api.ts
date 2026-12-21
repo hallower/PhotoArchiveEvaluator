@@ -528,5 +528,16 @@ export const api = {
       request<{ prompt: string }>("PUT", "/api/eval/documentary-prompt", { prompt }),
     rescoreDocumentary: () =>
       request<{ queued: boolean }>("POST", "/api/eval/rescore-documentary"),
+    reembed: () => request<ReembedStatus>("GET", "/api/eval/reembed"),
+    setReembed: (enabled: boolean) =>
+      request<ReembedStatus>("PUT", "/api/eval/reembed", { enabled }),
   },
 };
+
+export interface ReembedStatus {
+  enabled: boolean;
+  model: string;
+  done: number;
+  remaining: number;
+  failed_this_run: number;
+}

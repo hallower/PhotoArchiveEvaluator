@@ -11,7 +11,6 @@ import io
 import logging
 from pathlib import Path
 
-import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -27,7 +26,6 @@ from ..nas.session import open_dsm_client
 from ..storage.db import get_session
 from ..storage.models import (
     AdvancedReview,
-    Embedding,
     Evaluation,
     Photo,
     PhotoPath,
@@ -351,37 +349,22 @@ def semantic_search(
     limit: int = Query(50, ge=1, le=500),
     session: Session = Depends(get_session),
 ) -> dict:
-    """텍스트 쿼리 → CLIP 텍스트 임베딩 → 저장된 이미지 임베딩과 cosine similarity.
+    """텍스트 쿼리(한국어 가능) → 텍스트 임베딩 → 저장된 이미지 임베딩과 cosine similarity.
 
-    저장된 임베딩을 메모리에 로드해 단일 matmul로 점수 계산. 137장 ~1ms,
-    1만 장 ~80ms. 100K+에서는 sqlite-vec / Chroma 등 ANN 인덱스 검토.
+    임베딩 행렬은 메모리에 캐시된다(ai/vector_search.py). SigLIP 2 재임베딩 과도기에는
+    아직 CLIP 임베딩만 있는 사진도 함께 찾는다.
     """
     query = q.strip()
     if not query:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "empty query")
 
-    rows = session.execute(
-        select(Embedding.photo_id, Embedding.vector).where(
-            Embedding.model_id == "clip",
-            Embedding.model_version == "vit-l-14",
-        )
-    ).all()
-    if not rows:
+    from ..ai.vector_search import search as vector_search
+
+    hits = vector_search(session, query, limit)
+    if not hits:
         return {"items": [], "total": 0, "query": query}
-
-    # 텍스트 임베딩 (CLIP — default_embed_model 캐시 1회 로드)
-    from ..evaluator.worker import default_embed_model
-    text_vec = np.frombuffer(default_embed_model().embed_text(query).vector, dtype=np.float32)
-
-    photo_ids = np.array([r[0] for r in rows])
-    matrix = np.stack(
-        [np.frombuffer(r[1], dtype=np.float32) for r in rows]
-    )  # (N, 768)
-    sims = matrix @ text_vec  # (N,)
-    top_idx = np.argsort(-sims)[:limit]
-
-    top_ids = [int(photo_ids[i]) for i in top_idx]
-    top_sims = [float(sims[i]) for i in top_idx]
+    top_ids = [pid for pid, _ in hits]
+    top_sims = [sim for _, sim in hits]
 
     # 사진 정보 hydrate (id 순 보존)
     photos = session.execute(select(Photo).where(Photo.id.in_(top_ids))).scalars().all()
