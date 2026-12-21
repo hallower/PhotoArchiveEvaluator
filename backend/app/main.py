@@ -87,12 +87,12 @@ async def lifespan(app: FastAPI):
         recovered = recover_pending(session)
     if recovered:
         logger.info("recovered %d in_progress eval_jobs to pending", recovered)
-    # 이전 프로세스에서 끊긴 경로 복구(relocate) 잡 정리 — 화면이 '진행 중'으로 남지 않게.
+    # 이전 프로세스에서 끊긴 스캔 잡 정리 — 화면이 진행 중으로 남거나 자동 재스캔이 막히지 않게.
     from .scanner.relocate import recover_interrupted
 
     interrupted = recover_interrupted(SessionLocal)
     if interrupted:
-        logger.info("marked %d interrupted relocate scan_jobs", interrupted)
+        logger.info("marked %d interrupted scan_jobs", interrupted)
     # 미학 정규화 공식이 변경되었을 수 있으므로 raw_score → ai_score 재계산 (idempotent).
     try:
         updated = recalibrate_aesthetic(SessionLocal)

@@ -240,24 +240,25 @@ _RELOCATE_MARKER = '"kind": "relocate"'
 
 
 def recover_interrupted(session_factory: Callable[[], Session]) -> int:
-    """서버 시작 시: 이전 프로세스에서 끊긴 경로 복구 잡(running)을 interrupted로 표시.
+    """서버 시작 시: 이전 프로세스에서 끊긴 스캔 잡(pending/running)을 interrupted로 표시.
 
-    스레드는 프로세스와 함께 사라지므로 시작 시점의 running relocate 잡은 모두 끊긴 것이다.
-    그대로 두면 화면이 '진행 중'으로 남는다. failed가 아니라 interrupted로 두어 재시도
-    스케줄러가 자동으로 다시 돌리지 않게 한다 (사용자가 버튼으로 다시 시작).
-    일반 스캔 잡은 건드리지 않는다 — 자동 재스캔 조건에 영향을 주기 때문.
+    스캔 스레드는 프로세스와 함께 사라지므로 시작 시점의 running 잡은 모두 끊긴 것이다.
+    그대로 두면 화면이 '진행 중'으로 남고, 자동 재스캔(maybe_auto_rescan)은 running 잡이
+    하나라도 있으면 시작하지 않으므로 영영 멈춘다. failed가 아니라 interrupted로 두어
+    재시도 스케줄러가 곧바로 다시 돌리지 않게 한다 — 일반 스캔은 자동 재스캔이,
+    경로 복구는 사용자가 버튼으로 다시 시작한다.
     """
     with session_factory() as s:
         jobs = s.execute(
-            select(ScanJob).where(
-                ScanJob.state == "running",
-                ScanJob.folders.contains(_RELOCATE_MARKER),
-            )
+            select(ScanJob).where(ScanJob.state.in_(("pending", "running")))
         ).scalars().all()
         for j in jobs:
             j.state = "interrupted"
             j.finished_at = _utc_now()
-            j.error = "서버 재시작으로 중단됨 — [옮겨진 폴더 찾기]로 다시 시작하세요"
+            if _RELOCATE_MARKER in (j.folders or ""):
+                j.error = "서버 재시작으로 중단됨 — [옮겨진 폴더 찾기]로 다시 시작하세요"
+            else:
+                j.error = "서버 재시작으로 중단됨 — 자동 재스캔이 다시 실행합니다"
         s.commit()
         return len(jobs)
 
