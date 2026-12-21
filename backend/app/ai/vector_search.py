@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from ..storage.models import Embedding, Photo
 from .embedding_models import ACTIVE, LEGACY, EmbedSpec, load_model
+from .gpu import GPU_LOCK
 
 _FULL_RELOAD_SEC = 600
 
@@ -83,7 +84,10 @@ def _matrix(session: Session, spec: EmbedSpec) -> _Matrix | None:
 
 
 def _text_vec(spec: EmbedSpec, text: str) -> np.ndarray:
-    return np.frombuffer(load_model(spec.model_id).embed_text(text).vector, dtype=np.float32)
+    model = load_model(spec.model_id)
+    with GPU_LOCK:  # 평가 워커와 같은 모델을 공유 — forward 직렬화
+        vec = model.embed_text(text).vector
+    return np.frombuffer(vec, dtype=np.float32)
 
 
 def _dot(mat: np.ndarray, vec: np.ndarray, chunk: int = 16384) -> np.ndarray:

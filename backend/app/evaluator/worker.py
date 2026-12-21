@@ -23,6 +23,7 @@ import json
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from ..ai.gpu import GPU_LOCK
 from ..ai.base import CaptionModel, ScoreModel, TagModel
 from ..ai.embed import EmbeddingModel, cosine_similarity
 from ..ai.embedding_models import ACTIVE as ACTIVE_EMBED
@@ -39,7 +40,8 @@ MAX_ATTEMPTS = 3
 # GPU 직렬화: 다중 워커가 model.forward()를 동시에 호출하면 PyTorch 내부 상태가
 # 깨질 수 있어 단일 GPU에서는 lock으로 직렬화한다. 모델 forward 자체는 짧고
 # (~0.7s), I/O(다운로드, DB)는 lock 밖에서 병렬 진행되므로 다중 워커 효과가 있다.
-_gpu_lock = threading.Lock()
+# 검색·재채점(API 스레드)도 같은 lock을 쓴다 (ai/gpu.py).
+_gpu_lock = GPU_LOCK
 
 
 def _utc_now() -> datetime:
@@ -83,11 +85,13 @@ def default_tag_model() -> TagModel:
 def _build_tag_model() -> TagModel:
     from ..ai.local.clip_tagger import CLIPTagger
 
-    return CLIPTagger(
-        embed_model=default_embed_model(),
-        threshold=ACTIVE_EMBED.tag_threshold,
-        template=ACTIVE_EMBED.tag_template,
-    )
+    # 생성자가 태그 문구들을 GPU로 임베딩한다 — 워커 forward와 겹치지 않게.
+    with GPU_LOCK:
+        return CLIPTagger(
+            embed_model=default_embed_model(),
+            threshold=ACTIVE_EMBED.tag_threshold,
+            template=ACTIVE_EMBED.tag_template,
+        )
 
 
 # model_id는 점수 슬롯 이름(화면·API가 이 이름으로 조회)이라 모델이 바뀌어도 유지하고,

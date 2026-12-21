@@ -16,6 +16,7 @@ from collections.abc import Callable
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ..ai.gpu import GPU_LOCK
 from ..ai.embed import EmbeddingModel, cosine_similarity
 from ..ai.embedding_models import ACTIVE as ACTIVE_EMBED
 from ..ai.embedding_models import LEGACY as LEGACY_EMBED
@@ -53,7 +54,9 @@ def _rescore_slot(
             rows = [r for r in rows if r[0] not in done]
             if not rows:
                 continue
-            text_vec = load_embed_model(spec.model_id).embed_text(prompt).vector
+            model = load_embed_model(spec.model_id)
+            with GPU_LOCK:  # 평가 워커와 같은 모델을 공유 — forward 직렬화
+                text_vec = model.embed_text(prompt).vector
             score_fn = getattr(spec, score_fn_name)
             for photo_id, vector in rows:
                 sim = cosine_similarity(vector, text_vec)
