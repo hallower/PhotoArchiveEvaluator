@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field
 
 from ..auth.dependencies import require_auth
 from ..config import settings
-from ..evaluator.cluster import cluster_by_phash, group_clusters
+from ..evaluator.cluster import cluster_by_phash_cached, group_clusters
 from ..nas.dsm import redact_sid
 from ..nas.session import open_dsm_client
 from ..storage.db import get_session
@@ -88,32 +88,26 @@ def list_photos(
     if sort not in _SORT_OPTIONS:
         sort = "-taken_at"
 
+    # 점수 종류별로 사진마다 최신 evaluation 1행을 붙인다. 전체 evaluations를 GROUP BY 하지
+    # 않고, 활성 사진마다 (photo_id, model_id) 인덱스로 최신 id를 찾는다(상관 서브쿼리) —
+    # evaluations가 사진 수의 몇 배로 쌓여도 활성 사진 수에만 비례한다.
+    def _latest_eval_id(model_cond):
+        return (
+            select(func.max(Evaluation.id))
+            .where(Evaluation.photo_id == Photo.id, model_cond)
+            .correlate(Photo)
+            .scalar_subquery()
+        )
+
     # 미학(aesthetic) 점수: clip-prompt / clip-documentary 가 아닌 최신 1행
-    aest_sub = (
-        select(Evaluation.photo_id, func.max(Evaluation.id).label("eval_id"))
-        .where(Evaluation.model_id.notin_(("clip-prompt", "clip-documentary")))
-        .group_by(Evaluation.photo_id)
-        .subquery()
-    )
     e = aliased(Evaluation)
-
+    aest_id = _latest_eval_id(Evaluation.model_id.notin_(("clip-prompt", "clip-documentary")))
     # prompt 점수: model_id == 'clip-prompt' 의 최신 1행
-    prompt_sub = (
-        select(Evaluation.photo_id, func.max(Evaluation.id).label("eval_id"))
-        .where(Evaluation.model_id == "clip-prompt")
-        .group_by(Evaluation.photo_id)
-        .subquery()
-    )
     pe = aliased(Evaluation)
-
+    prompt_id = _latest_eval_id(Evaluation.model_id == "clip-prompt")
     # documentary 점수: model_id == 'clip-documentary' 의 최신 1행
-    doc_sub = (
-        select(Evaluation.photo_id, func.max(Evaluation.id).label("eval_id"))
-        .where(Evaluation.model_id == "clip-documentary")
-        .group_by(Evaluation.photo_id)
-        .subquery()
-    )
     de = aliased(Evaluation)
+    doc_id = _latest_eval_id(Evaluation.model_id == "clip-documentary")
 
     # 고급 평가 횟수: 카드에 배지로 표시하기 위한 사진별 카운트
     adv_sub = (
@@ -156,12 +150,10 @@ def list_photos(
             final_score.label("final_score"),
             func.coalesce(adv_sub.c.adv_count, 0).label("advanced_review_count"),
         )
-        .outerjoin(aest_sub, aest_sub.c.photo_id == Photo.id)
-        .outerjoin(e, e.id == aest_sub.c.eval_id)
-        .outerjoin(prompt_sub, prompt_sub.c.photo_id == Photo.id)
-        .outerjoin(pe, pe.id == prompt_sub.c.eval_id)
-        .outerjoin(doc_sub, doc_sub.c.photo_id == Photo.id)
-        .outerjoin(de, de.id == doc_sub.c.eval_id)
+        .select_from(Photo)
+        .outerjoin(e, e.id == aest_id)
+        .outerjoin(pe, pe.id == prompt_id)
+        .outerjoin(de, de.id == doc_id)
         .outerjoin(UserScore, UserScore.photo_id == Photo.id)
         .outerjoin(adv_sub, adv_sub.c.photo_id == Photo.id)
         .where(Photo.state == "active")
@@ -250,11 +242,13 @@ def list_photos(
     # 클러스터 모드: 필터링된 전체 행을 가져와 pHash로 묶고, 그 다음 sort/page.
     # 정렬은 클러스터 단위로 적용 (대표 = 가장 높은 final_score 멤버).
     all_rows = session.execute(base.order_by(sort_col)).all()
-    cluster_map = cluster_by_phash(
+    cluster_map = cluster_by_phash_cached(
         ((r.id, r.phash) for r in all_rows), max_distance=cluster_distance
     )
     groups = group_clusters(cluster_map)
     rows_by_id = {r.id: r for r in all_rows}
+    # 멤버를 현재 정렬 순서대로 두고 점수로 안정 정렬 — 동점이면 정렬 순서를 따른다.
+    sort_pos = {r.id: i for i, r in enumerate(all_rows)}
 
     def _final_or_zero(r) -> float:
         return float(r.final_score) if r.final_score is not None else 0.0
@@ -271,7 +265,10 @@ def list_photos(
         if len(member_ids) <= 1:
             items_full.append(_row_to_photo(r))
             continue
-        members_rows = [rows_by_id[mid] for mid in member_ids if mid in rows_by_id]
+        members_rows = sorted(
+            (rows_by_id[mid] for mid in member_ids if mid in rows_by_id),
+            key=lambda mr: sort_pos[mr.id],
+        )
         members_rows.sort(key=_final_or_zero, reverse=True)
         members_serialized = [_row_to_photo(mr) for mr in members_rows]
         items_full.append(

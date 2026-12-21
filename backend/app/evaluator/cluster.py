@@ -5,20 +5,18 @@
 쌍을 union-find로 합친다.
 
 성능
-- O(N²) 비교지만 numpy bit-parallel popcount로 매우 빠름.
-- 1만 장: ~0.5초 미만 (CPU). 10만 장: 수 초 — 그 이상 규모에서는
-  bucketing(예: BK-tree, MinHash LSH) 검토.
+- O(N²) 비교. 행 블록 단위 numpy XOR + np.bitwise_count(popcount)로 처리.
+- 8천 장 ~0.3초, 5.7만 장 ~10초(CPU). 그 이상 규모에서는 bucketing(BK-tree, LSH) 검토.
+- 라이브러리 목록은 cluster_by_phash_cached를 쓴다 — 정렬만 바꾸면 재계산하지 않는다.
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
+import threading
+from collections import OrderedDict, defaultdict
 from typing import Iterable
 
 import numpy as np
-
-# 256-entry popcount lookup. uint8 입력 → 비트수.
-_POPCOUNT_BYTE = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
 
 
 def _hex_to_uint64(hex_str: str) -> int | None:
@@ -30,12 +28,6 @@ def _hex_to_uint64(hex_str: str) -> int | None:
     if v < 0 or v >= (1 << 64):
         return None
     return v
-
-
-def _popcount_uint64_array(arr: np.ndarray) -> np.ndarray:
-    """uint64 배열의 각 원소에 대한 popcount. 결과는 uint16 배열."""
-    bytes_view = arr.view(np.uint8).reshape(-1, 8)
-    return _POPCOUNT_BYTE[bytes_view].sum(axis=1).astype(np.uint16)
 
 
 def cluster_by_phash(
@@ -78,14 +70,48 @@ def cluster_by_phash(
     n = len(photo_ids)
     if n >= 2:
         arr = np.array(hashes, dtype=np.uint64)
-        for i in range(n - 1):
-            xor = arr[i + 1 :] ^ arr[i]
-            distances = _popcount_uint64_array(xor)
-            close = np.where(distances <= max_distance)[0]
-            for j_off in close:
-                union(photo_ids[i], photo_ids[i + 1 + int(j_off)])
+        # 행 블록 × (그 뒤의 모든 해시)를 한 번에 비교한다. 블록 크기는 메모리
+        # (block × n × 9바이트)와 numpy 호출 횟수 사이의 절충.
+        block = max(1, min(256, 8_000_000 // n))
+        for start in range(0, n - 1, block):
+            rows = arr[start : start + block]
+            dist = np.bitwise_count(rows[:, None] ^ arr[None, start:])
+            ri, cj = np.nonzero(dist <= max_distance)
+            keep = cj > ri  # 자기 자신과 이미 본 (j<i) 쌍 제외 — 열은 start부터 시작
+            for i, j in zip((ri[keep] + start).tolist(), (cj[keep] + start).tolist()):
+                union(photo_ids[i], photo_ids[j])
 
     return {pid: find(pid) for pid in parent}
+
+
+_CACHE_SIZE = 4
+_cache: OrderedDict[tuple, dict[int, int]] = OrderedDict()
+_cache_lock = threading.Lock()
+
+
+def cluster_by_phash_cached(
+    items: Iterable[tuple[int, str | None]],
+    max_distance: int = 8,
+) -> dict[int, int]:
+    """cluster_by_phash와 같은 결과. 같은 사진 집합·임계값이면 이전 결과를 재사용한다.
+
+    목록에서 정렬만 바꾸면 사진 집합은 그대로라 다시 묶을 필요가 없다. 키는 (임계값,
+    정렬된 (id, phash) 튜플) 자체라 사진이 하나라도 추가·삭제·변경되면 새로 계산한다.
+    반환된 dict는 공유되므로 호출자는 수정하지 않는다.
+    """
+    key = (max_distance, tuple(sorted(items)))
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit is not None:
+            _cache.move_to_end(key)
+            return hit
+    result = cluster_by_phash(key[1], max_distance=max_distance)
+    with _cache_lock:
+        _cache[key] = result
+        _cache.move_to_end(key)
+        while len(_cache) > _CACHE_SIZE:
+            _cache.popitem(last=False)
+    return result
 
 
 def group_clusters(
