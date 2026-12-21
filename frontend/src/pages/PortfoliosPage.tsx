@@ -129,13 +129,18 @@ function PortfolioDetailModal({
   const [editName, setEditName] = useState("");
   const [editDesc, setEditDesc] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const load = () =>
-    api.portfolios.detail(portfolioId).then((d) => {
-      setDetail(d);
-      setEditName(d.name);
-      setEditDesc(d.description ?? "");
-    });
+    api.portfolios
+      .detail(portfolioId)
+      .then((d) => {
+        setDetail(d);
+        setEditName(d.name);
+        setEditDesc(d.description ?? "");
+        setLoadError(null);
+      })
+      .catch((e) => setLoadError(e instanceof Error ? e.message : String(e)));
 
   useEffect(() => {
     void load();
@@ -184,7 +189,9 @@ function PortfolioDetailModal({
   if (!detail) {
     return (
       <div className="modal-bg" onClick={onClose}>
-        <div className="empty">로딩 중...</div>
+        <div className="empty">
+          {loadError ? `포트폴리오를 불러오지 못했습니다: ${loadError}` : "로딩 중..."}
+        </div>
       </div>
     );
   }

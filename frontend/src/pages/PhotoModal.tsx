@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useEscape } from "../useEscape";
 import { api, type AdvancedReview, type ExternalModel, type PhotoDetail } from "../api";
 
 export function PhotoModal({
@@ -9,6 +10,7 @@ export function PhotoModal({
   onClose: () => void;
 }) {
   const [detail, setDetail] = useState<PhotoDetail | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [similar, setSimilar] = useState<
     { id: number; hamming: number; thumb_url: string }[] | null
@@ -40,7 +42,16 @@ export function PhotoModal({
     });
 
   const load = () =>
-    api.photos.detail(photoId).then(setDetail).catch(() => setDetail(null));
+    api.photos
+      .detail(photoId)
+      .then((d) => {
+        setDetail(d);
+        setLoadError(null);
+      })
+      .catch((e) => {
+        setDetail(null);
+        setLoadError(e instanceof Error ? e.message : String(e));
+      });
 
   useEffect(() => {
     void load();
@@ -49,13 +60,7 @@ export function PhotoModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [photoId]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  useEscape(onClose);
 
   const setUserScore = async (score: number | null) => {
     setBusy(true);
@@ -66,6 +71,8 @@ export function PhotoModal({
         await api.photos.setUserScore(photoId, score);
       }
       await load();
+    } catch (e) {
+      alert(`실패: ${e instanceof Error ? e.message : e}`);
     } finally {
       setBusy(false);
     }
@@ -90,6 +97,8 @@ export function PhotoModal({
       } else {
         await load();
       }
+    } catch (e) {
+      alert(`실패: ${e instanceof Error ? e.message : e}`);
     } finally {
       setBusy(false);
     }
@@ -108,6 +117,8 @@ export function PhotoModal({
     try {
       await api.photos.bulkDelete([detail.id]);
       onClose();
+    } catch (e) {
+      alert(`실패: ${e instanceof Error ? e.message : e}`);
     } finally {
       setBusy(false);
     }
@@ -124,6 +135,8 @@ export function PhotoModal({
           thumb_url: it.thumb_url,
         })),
       );
+    } catch (e) {
+      alert(`실패: ${e instanceof Error ? e.message : e}`);
     } finally {
       setBusy(false);
     }
@@ -137,13 +150,15 @@ export function PhotoModal({
   const userScore = detail?.user_score ?? null;
 
   return (
-    <div className="modal-bg" onClick={onClose}>
+    <div className="modal-bg" onClick={onClose} style={{ zIndex: 300 }}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="photo-pane">
           {detail ? (
             <img src={`/api/photos/${detail.id}/thumb?size=800`} alt={`photo ${detail.id}`} />
           ) : (
-            <div className="empty">불러오는 중...</div>
+            <div className="empty">
+              {loadError ? `사진 정보를 불러오지 못했습니다: ${loadError}` : "불러오는 중..."}
+            </div>
           )}
         </div>
         <div className="info-pane">
@@ -503,16 +518,10 @@ function AdvancedReviewsListModal({
     }
   };
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  useEscape(onClose);
 
   return (
-    <div className="modal-bg" onClick={onClose} style={{ zIndex: 200 }}>
+    <div className="modal-bg" onClick={onClose} style={{ zIndex: 400 }}>
       <div
         className="modal"
         onClick={(e) => e.stopPropagation()}
@@ -729,19 +738,33 @@ function AdvancedReviewDialog({
   const [response, setResponse] = useState<string | null>(null);
 
   useEffect(() => {
-    void api.settings.get().then((s) => {
-      setPrompt(s.default_advanced_prompt);
-      setDefaultPrompt(s.default_advanced_prompt);
-      setModel(s.external_default_model);
-    });
+    void api.settings
+      .get()
+      .then((s) => {
+        setPrompt(s.default_advanced_prompt);
+        setDefaultPrompt(s.default_advanced_prompt);
+        setModel(s.external_default_model);
+      })
+      .catch(() => {});
     void api.advanced.models().then((r) => setModels(r.models)).catch(() => {});
   }, []);
 
   useEffect(() => {
-    void api.advanced.costPreview(photoId, model).then((r) => {
-      setCostEstimate(r.cost_usd_estimate);
-    });
+    // 모델을 바꾸는 사이 이전 모델의 추정치가 늦게 도착해 덮어쓰지 않게.
+    let cancelled = false;
+    setCostEstimate(null);
+    void api.advanced
+      .costPreview(photoId, model)
+      .then((r) => {
+        if (!cancelled) setCostEstimate(r.cost_usd_estimate);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [photoId, model]);
+
+  useEscape(onClose);
 
   const run = async () => {
     setBusy(true);
@@ -760,7 +783,7 @@ function AdvancedReviewDialog({
   };
 
   return (
-    <div className="modal-bg" onClick={onClose} style={{ zIndex: 200 }}>
+    <div className="modal-bg" onClick={onClose} style={{ zIndex: 400 }}>
       <div
         className="modal"
         style={{
@@ -978,20 +1001,34 @@ function DocumentaryPanelDialog({
   >(null);
 
   useEffect(() => {
-    void api.advanced.listPersonas().then((r) => {
-      setPersonas(r.personas);
-      setSelected(new Set(r.personas.map((p) => p.id)));
-    });
-    void api.settings.get().then((s) => setModel(s.external_default_model));
+    void api.advanced
+      .listPersonas()
+      .then((r) => {
+        setPersonas(r.personas);
+        setSelected(new Set(r.personas.map((p) => p.id)));
+      })
+      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
+    void api.settings
+      .get()
+      .then((s) => setModel(s.external_default_model))
+      .catch(() => {});
     void api.advanced.models().then((r) => setModels(r.models)).catch(() => {});
   }, []);
 
   useEffect(() => {
     if (!model) return;
+    let cancelled = false;
     void api.advanced
       .costPreview(photoId, model)
-      .then((r) => setCostPerCall(r.cost_usd_estimate))
-      .catch(() => setCostPerCall(null));
+      .then((r) => {
+        if (!cancelled) setCostPerCall(r.cost_usd_estimate);
+      })
+      .catch(() => {
+        if (!cancelled) setCostPerCall(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [photoId, model]);
 
   const toggle = (id: string) =>
@@ -1004,6 +1041,8 @@ function DocumentaryPanelDialog({
 
   const totalCost =
     costPerCall !== null ? costPerCall * selected.size : null;
+
+  useEscape(onClose);
 
   const run = async () => {
     if (selected.size === 0) return;
@@ -1027,7 +1066,7 @@ function DocumentaryPanelDialog({
   };
 
   return (
-    <div className="modal-bg" onClick={onClose} style={{ zIndex: 200 }}>
+    <div className="modal-bg" onClick={onClose} style={{ zIndex: 400 }}>
       <div
         className="modal"
         onClick={(e) => e.stopPropagation()}

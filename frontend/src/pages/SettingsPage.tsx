@@ -10,6 +10,7 @@ import {
 
 export function SettingsPage({ onClose }: { onClose: () => void }) {
   const [s, setS] = useState<AppSettings | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
@@ -31,7 +32,10 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
       .catch(() => {});
 
   useEffect(() => {
-    void api.settings.get().then(setS);
+    void api.settings
+      .get()
+      .then(setS)
+      .catch((e) => setLoadError(e instanceof Error ? e.message : String(e)));
     void api.backup.list().then(setBackups).catch(() => {});
     void api.advanced.models().then((r) => setModels(r.models)).catch(() => {});
     void reloadScannedPaths();
@@ -105,7 +109,9 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
   if (!s) {
     return (
       <div className="modal-bg" onClick={onClose}>
-        <div className="empty">로딩 중...</div>
+        <div className="empty">
+          {loadError ? `설정을 불러오지 못했습니다: ${loadError}` : "로딩 중..."}
+        </div>
       </div>
     );
   }

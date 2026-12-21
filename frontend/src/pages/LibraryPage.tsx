@@ -8,6 +8,7 @@ import {
   type QueueCounts,
   type ScanJob,
 } from "../api";
+import { useEscape } from "../useEscape";
 import { ContestsPage } from "./ContestsPage";
 import { PhotoModal } from "./PhotoModal";
 import { PortfoliosPage } from "./PortfoliosPage";
@@ -370,9 +371,21 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
     void fetchList();
   }, [fetchList]);
 
+  // NAS·서버가 느리면 한 번의 폴링이 5초를 넘길 수 있다 — 겹쳐 돌면 같은 완료를 두 번
+  // 알리거나 상태를 두 번 초기화하므로, 이전 폴링이 끝나지 않았으면 건너뛴다.
+  const pollBusy = useRef(false);
   useEffect(() => {
-    void pollActivity();
-    const id = setInterval(() => void pollActivity(), 5000);
+    const tick = async () => {
+      if (pollBusy.current) return;
+      pollBusy.current = true;
+      try {
+        await pollActivity();
+      } finally {
+        pollBusy.current = false;
+      }
+    };
+    void tick();
+    const id = setInterval(() => void tick(), 5000);
     return () => clearInterval(id);
   }, [pollActivity]);
 
@@ -590,6 +603,10 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
             onChange={(e) => setMinScore(parseFloat(e.target.value))}
             disabled={searchActive}
           >
+            {![0, 40, 60, 70, 80, 90, 95].includes(minScore) && (
+              // 설정에서 목록에 없는 값(예: 75)을 기본값으로 저장한 경우에도 그대로 보이게
+              <option value={String(minScore)}>{minScore} 이상 (설정값)</option>
+            )}
             <option value="0">전체</option>
             <option value="40">40 이상</option>
             <option value="60">60 이상</option>
@@ -898,8 +915,13 @@ function RetryingThumb({
   const [attempt, setAttempt] = useState(0);
   const timer = useRef<number | null>(null);
 
-  // 외부에서 다시 요청하라고 하면(bust 변경) 재시도 횟수를 초기화
+  // 외부에서 다시 요청하라고 하면(bust 변경) 재시도 횟수를 초기화. 대기 중인 재시도
+  // 타이머도 취소한다 — 남아 있으면 초기화 직후 attempt를 다시 올린다.
   useEffect(() => {
+    if (timer.current !== null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
     setAttempt(0);
   }, [bust, url]);
   useEffect(
@@ -1154,13 +1176,7 @@ function ClusterDetailModal({
   onOpenPhoto: (id: number) => void;
   onClose: () => void;
 }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  useEscape(onClose);
 
   return (
     <div className="modal-bg" onClick={onClose} style={{ zIndex: 90 }}>
