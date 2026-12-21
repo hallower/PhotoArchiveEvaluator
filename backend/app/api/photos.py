@@ -649,15 +649,24 @@ def get_thumb(
 
     cache_path = settings.thumb_dir / f"{photo_id}_{size}.jpg"
     if not cache_path.exists():
-        pp = session.execute(
-            select(PhotoPath).where(PhotoPath.photo_id == photo_id).limit(1)
-        ).scalar_one_or_none()
-        if pp is None:
+        # 같은 사진이 여러 경로에 있을 수 있다(파일 이동 후 재스캔) — 최근 확인된 경로부터,
+        # 없는 경로는 건너뛴다.
+        paths = session.execute(
+            select(PhotoPath)
+            .where(PhotoPath.photo_id == photo_id)
+            .order_by(PhotoPath.last_seen_at.desc(), PhotoPath.id.desc())
+        ).scalars().all()
+        if not paths:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "photo path not found")
-        try:
-            src = _open_source_image(session, pp)
-        except FileNotFoundError as exc:
-            raise HTTPException(status.HTTP_410_GONE, "source file missing") from exc
+        src = None
+        for pp in paths:
+            try:
+                src = _open_source_image(session, pp)
+                break
+            except FileNotFoundError:
+                continue
+        if src is None:
+            raise HTTPException(status.HTTP_410_GONE, "source file missing")
         try:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             with src as img:
