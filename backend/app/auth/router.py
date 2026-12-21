@@ -9,15 +9,72 @@
 
 from __future__ import annotations
 
+import logging
+import threading
+import time
+
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..storage.db import get_session
+from .dependencies import is_authenticated
 from .password import hash_password, verify_password
-from .store import get_password_hash, is_setup, set_password_hash
+from .store import (
+    current_session_gen,
+    get_password_hash,
+    is_setup,
+    rotate_session_gen,
+    set_password_hash,
+)
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+# 로그인 실패 제한 — 같은 네트워크(LAN)의 누구나 비밀번호를 무한히 대입할 수 없게.
+# IP별로 _FAIL_WINDOW 안에 _FAIL_LIMIT번 틀리면 그 IP는 창이 지날 때까지 429.
+# 여러 IP로 나눠 시도하는 경우를 막는 전체 한도도 둔다.
+_FAIL_WINDOW = 15 * 60
+_FAIL_LIMIT = 5
+_FAIL_LIMIT_ALL = 30
+_fails: dict[str, list[float]] = {}
+_fails_lock = threading.Lock()
+_LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "?"
+
+
+def _check_login_rate(ip: str) -> None:
+    now = time.monotonic()
+    with _fails_lock:
+        for key in (ip, "*"):
+            _fails[key] = [t for t in _fails.get(key, []) if now - t < _FAIL_WINDOW]
+        for key, limit in ((ip, _FAIL_LIMIT), ("*", _FAIL_LIMIT_ALL)):
+            hits = _fails[key]
+            if len(hits) >= limit:
+                retry = int(_FAIL_WINDOW - (now - hits[0])) + 1
+                raise HTTPException(
+                    status.HTTP_429_TOO_MANY_REQUESTS,
+                    f"too many failed logins — try again in {retry // 60 + 1} min",
+                    headers={"Retry-After": str(retry)},
+                )
+
+
+def _record_login_failure(ip: str) -> None:
+    now = time.monotonic()
+    with _fails_lock:
+        _fails.setdefault(ip, []).append(now)
+        _fails.setdefault("*", []).append(now)
+    log.warning("failed login from %s", ip)
+
+
+def _start_session(request: Request) -> None:
+    request.session.clear()
+    request.session["auth"] = True
+    request.session["gen"] = current_session_gen()
 
 
 class _PasswordIn(BaseModel):
@@ -31,7 +88,7 @@ class _LoginIn(BaseModel):
 @router.get("/status")
 def status_(request: Request, session: Session = Depends(get_session)) -> dict:
     return {
-        "authenticated": bool(request.session.get("auth")),
+        "authenticated": is_authenticated(request),
         "setup_required": not is_setup(session),
     }
 
@@ -45,8 +102,14 @@ def setup(
     if is_setup(session):
         # 이미 세팅된 시스템에서 재설정은 인증된 change-password 경로로 분리.
         raise HTTPException(status.HTTP_409_CONFLICT, "already set up")
+    # 아직 비밀번호가 없는 새 설치를 같은 네트워크의 다른 기기가 먼저 차지하지 못하게.
+    if _client_ip(request) not in _LOOPBACK:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "initial setup is only allowed from this computer (http://localhost)",
+        )
     set_password_hash(session, hash_password(body.password))
-    request.session["auth"] = True
+    _start_session(request)
 
 
 @router.post("/login")
@@ -55,16 +118,25 @@ def login(
     request: Request,
     session: Session = Depends(get_session),
 ) -> dict:
+    ip = _client_ip(request)
+    _check_login_rate(ip)
     h = get_password_hash(session)
     if h is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "setup required")
     if not verify_password(body.password, h):
+        _record_login_failure(ip)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid password")
-    request.session["auth"] = True
+    with _fails_lock:
+        _fails.pop(ip, None)
+    _start_session(request)
     return {"ok": True}
 
 
 @router.post("/logout")
 def logout(request: Request) -> dict:
+    """로그아웃. 단일 사용자 앱이라 모든 기기의 로그인 세션을 함께 끊는다
+    (쿠키가 새어 나갔을 때 끊을 수 있는 유일한 방법)."""
+    if is_authenticated(request):
+        rotate_session_gen()
     request.session.clear()
     return {"ok": True}

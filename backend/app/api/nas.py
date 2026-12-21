@@ -26,7 +26,7 @@ from ..nas.credentials import (
     save_config,
     save_device_id,
 )
-from ..nas.dsm import DSMClient, DSMError, query_api_info
+from ..nas.dsm import DSMClient, DSMError, redact_sid, query_api_info
 from ..nas.session import get_shared_client, reset_shared_client
 from ..storage.db import get_session
 
@@ -58,7 +58,7 @@ def test_connection(body: _NASCreds) -> dict:
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
-            f"NAS unreachable or not DSM: {exc}",
+            f"NAS unreachable or not DSM: {redact_sid(str(exc))}",
         ) from exc
 
     if not info.get("success"):
@@ -69,9 +69,9 @@ def test_connection(body: _NASCreds) -> dict:
             client.login(body.username, body.password, otp_code=body.otp_code)
             shares = client.list_shares()
     except DSMError as exc:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from exc
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, redact_sid(str(exc))) from exc
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"connection failed: {exc}") from exc
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"connection failed: {redact_sid(str(exc))}") from exc
 
     return {
         "ok": True,
@@ -95,9 +95,9 @@ def setup(body: _NASSetup, session: Session = Depends(get_session)) -> None:
             )
             device_id = client.device_id
     except DSMError as exc:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from exc
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, redact_sid(str(exc))) from exc
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, redact_sid(str(exc))) from exc
 
     save_config(
         session,
@@ -161,7 +161,7 @@ def list_folders(
             ],
         }
     except DSMError as exc:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, redact_sid(str(exc))) from exc
 
 
 @router.delete("", status_code=status.HTTP_204_NO_CONTENT)

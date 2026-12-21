@@ -251,9 +251,8 @@ class DSMClient:
             "enable_device_token": False,
         }
         log.info(
-            "DSM login ok: %s sid=...%s did=%s",
+            "DSM login ok: %s did=%s",  # sid는 일부도 남기지 않는다
             self.base_url,
-            self._sid[-6:],
             "yes" if self._device_id else "no",
         )
 

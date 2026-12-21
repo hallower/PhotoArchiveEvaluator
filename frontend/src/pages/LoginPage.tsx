@@ -28,7 +28,14 @@ export function LoginPage({
       }
       onSuccess();
     } catch (e) {
-      const msg = e instanceof ApiError ? e.detail || e.message : String(e);
+      let msg = e instanceof ApiError ? e.detail || e.message : String(e);
+      if (e instanceof ApiError) {
+        if (e.status === 401) msg = "비밀번호가 올바르지 않습니다.";
+        else if (e.status === 429)
+          msg = "로그인 실패가 너무 많습니다. 15분쯤 뒤에 다시 시도해 주세요.";
+        else if (e.status === 403)
+          msg = "처음 설정은 서버가 실행 중인 이 컴퓨터(http://localhost)에서만 할 수 있습니다.";
+      }
       setError(msg);
     } finally {
       setBusy(false);
