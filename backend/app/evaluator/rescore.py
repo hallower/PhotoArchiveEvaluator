@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from collections.abc import Callable
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from ..ai.gpu import GPU_LOCK
@@ -30,9 +31,17 @@ from .worker import DOCUMENTARY_MODEL_ID, PROMPT_MODEL_ID
 log = logging.getLogger(__name__)
 
 
+# 슬롯별로 재채점을 한 번에 하나만. 두 재채점이 겹치면 이전 프롬프트로 계산한 쪽이
+# 나중에 커밋돼 최종 점수가 될 수 있었다(최신 행이 이긴다).
+_slot_locks: dict[str, threading.Lock] = {
+    PROMPT_MODEL_ID: threading.Lock(),
+    DOCUMENTARY_MODEL_ID: threading.Lock(),
+}
+
+
 def _rescore_slot(
     session_factory: Callable[[], Session],
-    prompt: str,
+    get_prompt: Callable[[Session], str],
     slot_model_id: str,
     score_fn_name: str,
 ) -> int:
@@ -40,7 +49,38 @@ def _rescore_slot(
 
     현재 모델(SigLIP 2) 임베딩이 있는 사진은 그것으로, 아직 이전 모델(CLIP) 임베딩만 있는
     사진은 CLIP으로 계산한다 — 모델마다 변환식이 다르다(ai/embedding_models.py).
+    프롬프트는 lock을 잡은 뒤에 읽는다 — 기다리는 동안 바뀐 최신 프롬프트로 계산하도록.
+    끝나면 이 슬롯의 이전 행을 지워 사진마다 최신 1행만 남긴다(재채점마다 쌓이지 않게).
     """
+    with _slot_locks[slot_model_id]:
+        with session_factory() as s:
+            prompt = get_prompt(s)
+        added = _rescore_slot_locked(session_factory, prompt, slot_model_id, score_fn_name)
+        pruned = _prune_old_rows(session_factory, slot_model_id)
+    log.info("%s rescore: added=%d pruned_old=%d", slot_model_id, added, pruned)
+    return added
+
+
+def _prune_old_rows(session_factory: Callable[[], Session], slot_model_id: str) -> int:
+    """슬롯에서 사진마다 가장 최근(id 최대) 행만 남긴다. 화면·API는 최신 행만 쓴다."""
+    with session_factory() as s:
+        n = s.execute(
+            text(
+                "DELETE FROM evaluations WHERE model_id = :m AND id NOT IN "
+                "(SELECT MAX(id) FROM evaluations WHERE model_id = :m GROUP BY photo_id)"
+            ),
+            {"m": slot_model_id},
+        ).rowcount or 0
+        s.commit()
+    return int(n)
+
+
+def _rescore_slot_locked(
+    session_factory: Callable[[], Session],
+    prompt: str,
+    slot_model_id: str,
+    score_fn_name: str,
+) -> int:
     added = 0
     done: set[int] = set()
     for spec in (ACTIVE_EMBED, LEGACY_EMBED):
@@ -81,11 +121,7 @@ def rescore_prompt(
     embed_model: EmbeddingModel | None = None,  # noqa: ARG001 — 호환용 (모델은 임베딩별로 고름)
 ) -> int:
     """모든 photo에 대해 prompt 점수를 재계산. 추가된 evaluations 행 수 반환."""
-    with session_factory() as s:
-        prompt = get_eval_prompt(s)
-    added = _rescore_slot(session_factory, prompt, PROMPT_MODEL_ID, "prompt_score")
-    log.info("prompt rescore: added=%d evaluations", added)
-    return added
+    return _rescore_slot(session_factory, get_eval_prompt, PROMPT_MODEL_ID, "prompt_score")
 
 
 def rescore_documentary(
@@ -97,11 +133,49 @@ def rescore_documentary(
     임베딩이 없는 사진은 처리할 수 없다. 그런 사진까지 커버하려면
     `ensure_documentary_coverage()`를 사용.
     """
-    with session_factory() as s:
-        prompt = get_documentary_prompt(s)
-    added = _rescore_slot(session_factory, prompt, DOCUMENTARY_MODEL_ID, "doc_score")
-    log.info("documentary rescore: added=%d evaluations", added)
-    return added
+    return _rescore_slot(
+        session_factory, get_documentary_prompt, DOCUMENTARY_MODEL_ID, "doc_score"
+    )
+
+
+_bg_guard = threading.Lock()
+_bg_state: dict[str, dict[str, bool]] = {}
+
+
+def request_rescore(kind: str) -> bool:
+    """백그라운드 재채점 요청. kind: 'prompt' | 'documentary'.
+
+    이미 같은 종류가 돌고 있으면 새 스레드를 띄우지 않고, 끝난 뒤 한 번 더 돌게 표시한다
+    (그 사이 저장된 최신 프롬프트로). 새로 시작했으면 True.
+    """
+    if kind not in ("prompt", "documentary"):
+        raise ValueError(kind)
+    with _bg_guard:
+        st = _bg_state.setdefault(kind, {"running": False, "again": False})
+        if st["running"]:
+            st["again"] = True
+            return False
+        st["running"] = True
+    threading.Thread(target=_bg_loop, args=(kind,), daemon=True, name=f"{kind}-rescore").start()
+    return True
+
+
+def _bg_loop(kind: str) -> None:
+    from ..storage.db import SessionLocal
+
+    fn = rescore_prompt if kind == "prompt" else rescore_documentary
+    while True:
+        try:
+            fn(SessionLocal)
+        except Exception:  # noqa: BLE001
+            log.exception("%s rescore failed", kind)
+        with _bg_guard:
+            st = _bg_state[kind]
+            if st["again"]:
+                st["again"] = False
+                continue
+            st["running"] = False
+            return
 
 
 def ensure_documentary_coverage(

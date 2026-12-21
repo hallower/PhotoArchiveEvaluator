@@ -21,7 +21,7 @@ from ..config import settings as app_settings
 from ..storage.models import Photo, PhotoPath
 
 from ..auth.dependencies import require_auth
-from ..evaluator.rescore import rescore_prompt
+from ..evaluator.rescore import request_rescore
 from ..nas.credentials import load_config, load_device_id, load_password
 from ..scanner.dsm import DSMScanner
 from ..scanner.local import LocalScanner
@@ -132,12 +132,7 @@ def put_settings(
 
     # prompt가 바뀌었으면 백그라운드 재평가 큐
     if prompt_changed:
-        threading.Thread(
-            target=rescore_prompt,
-            args=(SessionLocal,),
-            daemon=True,
-            name="prompt-rescore",
-        ).start()
+        request_rescore("prompt")
 
     return {"ok": True, "prompt_rescored": prompt_changed}
 

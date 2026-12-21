@@ -16,11 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..auth.dependencies import require_auth
-from ..evaluator.rescore import (
-    recalibrate_aesthetic,
-    rescore_documentary,
-    rescore_prompt,
-)
+from ..evaluator.rescore import recalibrate_aesthetic, request_rescore
 from ..evaluator.worker import EvaluatorWorker
 from ..settings_store import (
     DEFAULT_DOCUMENTARY_PROMPT,
@@ -88,21 +84,17 @@ def put_prompt(body: _PromptUpdate, session: Session = Depends(get_session)) -> 
     text = body.prompt.strip()
     if not text:
         text = DEFAULT_EVAL_PROMPT
+    changed = text != get_eval_prompt(session)
     set_value(session, EVAL_PROMPT, text)
-    return {"prompt": text}
+    if changed:  # PUT /api/settings와 같게 — 점수가 저장된 프롬프트와 어긋나지 않게
+        request_rescore("prompt")
+    return {"prompt": text, "prompt_rescored": changed}
 
 
 @router.post("/rescore-prompt", status_code=status.HTTP_202_ACCEPTED)
 def trigger_rescore_prompt() -> dict:
     """저장된 임베딩만으로 prompt 점수를 재계산 (CLIP forward 불필요)."""
-    thread = threading.Thread(
-        target=rescore_prompt,
-        args=(SessionLocal,),
-        daemon=True,
-        name="prompt-rescore",
-    )
-    thread.start()
-    return {"queued": True}
+    return {"queued": True, "started": request_rescore("prompt")}
 
 
 @router.post("/recalibrate-aesthetic")
@@ -130,21 +122,17 @@ def put_documentary_prompt(
     text = body.prompt.strip()
     if not text:
         text = DEFAULT_DOCUMENTARY_PROMPT
+    changed = text != get_documentary_prompt(session)
     set_value(session, EVAL_DOCUMENTARY_PROMPT, text)
-    return {"prompt": text}
+    if changed:
+        request_rescore("documentary")
+    return {"prompt": text, "prompt_rescored": changed}
 
 
 @router.post("/rescore-documentary", status_code=status.HTTP_202_ACCEPTED)
 def trigger_rescore_documentary() -> dict:
     """저장된 임베딩으로 documentary 점수를 재계산 (CLIP text forward 1회만)."""
-    thread = threading.Thread(
-        target=rescore_documentary,
-        args=(SessionLocal,),
-        daemon=True,
-        name="documentary-rescore",
-    )
-    thread.start()
-    return {"queued": True}
+    return {"queued": True, "started": request_rescore("documentary")}
 
 
 class _ReembedToggle(BaseModel):
