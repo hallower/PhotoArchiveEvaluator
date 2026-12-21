@@ -68,7 +68,7 @@ _SORT_OPTIONS = {
 @router.get("")
 def list_photos(
     session: Session = Depends(get_session),
-    limit: int = Query(50, ge=1, le=200),
+    limit: int = Query(50, ge=1, le=1000),
     offset: int = Query(0, ge=0),
     min_score: float | None = Query(80.0),
     max_score: float | None = Query(None),
@@ -229,7 +229,8 @@ def list_photos(
         }
 
     if not cluster:
-        paged = base.order_by(sort_col).offset(offset).limit(limit)
+        # 동점(같은 촬영일·점수)일 때 순서가 매번 달라지면 페이지 사이에 중복·누락이 생긴다.
+        paged = base.order_by(sort_col, desc(Photo.id)).offset(offset).limit(limit)
         total = session.execute(select(func.count()).select_from(base.subquery())).scalar() or 0
         rows = session.execute(paged).all()
         return {
@@ -241,7 +242,7 @@ def list_photos(
 
     # 클러스터 모드: 필터링된 전체 행을 가져와 pHash로 묶고, 그 다음 sort/page.
     # 정렬은 클러스터 단위로 적용 (대표 = 가장 높은 final_score 멤버).
-    all_rows = session.execute(base.order_by(sort_col)).all()
+    all_rows = session.execute(base.order_by(sort_col, desc(Photo.id))).all()
     cluster_map = cluster_by_phash_cached(
         ((r.id, r.phash) for r in all_rows), max_distance=cluster_distance
     )

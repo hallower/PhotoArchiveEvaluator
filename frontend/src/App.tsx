@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, ApiError, type AuthStatus } from "./api";
+import { api, ApiError, setUnauthorizedHandler, type AuthStatus } from "./api";
 import { LoginPage } from "./pages/LoginPage";
 import { LibraryPage } from "./pages/LibraryPage";
 
@@ -12,6 +12,17 @@ export default function App() {
       .status()
       .then(setAuthStatus)
       .catch((e: ApiError) => setError(e.detail || e.message));
+  }, []);
+
+  // 사용 중에 세션이 만료되면 로그인 화면으로. (그대로 두면 썸네일이 전부 실패해
+  // '원본을 찾지 못한 사진' 안내가 잘못 뜨고 목록이 조용히 멈춘다.)
+  useEffect(() => {
+    setUnauthorizedHandler(() =>
+      setAuthStatus((cur) =>
+        cur && cur.authenticated ? { authenticated: false, setup_required: false } : cur,
+      ),
+    );
+    return () => setUnauthorizedHandler(null);
   }, []);
 
   if (error) {

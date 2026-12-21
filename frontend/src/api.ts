@@ -204,6 +204,12 @@ export interface ScanJob {
   folders?: string; // JSON: [{kind: "dsm" | "local" | "relocate", path}]
 }
 
+// 로그인 세션이 만료되면(401) 앱을 로그인 화면으로 돌려보낸다. App이 등록한다.
+let unauthorizedHandler: (() => void) | null = null;
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const init: RequestInit = {
     method,
@@ -212,6 +218,9 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     body: body ? JSON.stringify(body) : undefined,
   };
   const res = await fetch(path, init);
+  if (res.status === 401 && !path.startsWith("/api/auth/")) {
+    unauthorizedHandler?.();
+  }
   if (!res.ok) {
     const detail = await res.text();
     throw new ApiError(res.status, detail);

@@ -27,6 +27,13 @@ const SORT_OPTIONS = [
   { value: "-id", label: "최근 등록" },
 ];
 
+const PAGE_SIZE = 200;
+// 새로고침(사진 창 닫기 등) 때 이미 펼쳐 둔 만큼 다시 불러오되 이 이상은 처음부터.
+const MAX_REFRESH = 1000;
+
+const itemKey = (it: LibraryItem) =>
+  it.type === "cluster" ? `c-${it.cluster_id}` : `p-${it.id}`;
+
 export function LibraryPage({ onLogout }: { onLogout: () => void }) {
   const [items, setItems] = useState<LibraryItem[]>([]);
   const [total, setTotal] = useState(0);
@@ -40,6 +47,13 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
   const [searchQuery, setSearchQuery] = useState("");
   const [searchActive, setSearchActive] = useState(false);
   const [keyword, setKeyword] = useState("");
+  // 입력 중에는 매 글자마다 목록을 다시 받지 않도록 잠시 멈췄을 때만 반영한다.
+  const [debouncedKeyword, setDebouncedKeyword] = useState("");
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+  // 목록 요청 순번 — 늦게 도착한 이전 요청(정렬·필터를 빠르게 바꿀 때)의 응답은 버린다.
+  const listSeq = useRef(0);
+  const itemsLen = useRef(0);
   const [advancedFilter, setAdvancedFilter] = useState<"all" | "with" | "without">("all");
   const [clusterMode, setClusterMode] = useState(true);
   const [clusterDistance, setClusterDistance] = useState<number>(8);
@@ -112,26 +126,85 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
       ),
     );
 
-  const fetchList = useCallback(async () => {
-    setLoading(true);
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedKeyword(keyword), 400);
+    return () => clearTimeout(t);
+  }, [keyword]);
+
+  useEffect(() => {
+    itemsLen.current = items.length;
+  }, [items]);
+
+  const listQuery = useMemo(
+    () => ({
+      min_score: minScore,
+      sort,
+      q: debouncedKeyword.trim() || undefined,
+      has_advanced:
+        advancedFilter === "with" ? true : advancedFilter === "without" ? false : undefined,
+      cluster: clusterMode || undefined,
+      cluster_distance: clusterMode ? clusterDistance : undefined,
+    }),
+    [minScore, sort, debouncedKeyword, advancedFilter, clusterMode, clusterDistance],
+  );
+
+  // 조건이 바뀌면 선택을 비운다 — 화면에서 사라진 사진이 일괄 삭제·추가 대상에 남지 않게.
+  useEffect(() => {
+    setSelectedSet(new Set());
+  }, [listQuery]);
+
+  /** 첫 페이지부터 다시 받는다. keep=true면 지금까지 펼친 만큼(최대 MAX_REFRESH) 유지. */
+  const fetchList = useCallback(
+    async (keep = false) => {
+      const seq = ++listSeq.current;
+      const limit = keep
+        ? Math.min(Math.max(PAGE_SIZE, itemsLen.current), MAX_REFRESH)
+        : PAGE_SIZE;
+      setLoading(true);
+      try {
+        const res = await api.photos.list({ ...listQuery, limit, offset: 0 });
+        if (seq !== listSeq.current) return;
+        setItems(res.items);
+        setTotal(res.total);
+        setSearchActive(false);
+        setListError(null);
+      } catch (e) {
+        if (seq !== listSeq.current) return;
+        setListError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (seq === listSeq.current) setLoading(false);
+      }
+    },
+    [listQuery],
+  );
+
+  const loadMore = useCallback(async () => {
+    const seq = listSeq.current;
+    setLoadingMore(true);
     try {
       const res = await api.photos.list({
-        min_score: minScore,
-        sort,
-        limit: 200,
-        q: keyword.trim() || undefined,
-        has_advanced:
-          advancedFilter === "with" ? true : advancedFilter === "without" ? false : undefined,
-        cluster: clusterMode || undefined,
-        cluster_distance: clusterMode ? clusterDistance : undefined,
+        ...listQuery,
+        limit: PAGE_SIZE,
+        offset: itemsLen.current,
       });
-      setItems(res.items);
+      if (seq !== listSeq.current) return; // 그 사이 조건이 바뀌었다
+      setItems((prev) => {
+        const seen = new Set(prev.map(itemKey));
+        return [...prev, ...res.items.filter((it) => !seen.has(itemKey(it)))];
+      });
       setTotal(res.total);
-      setSearchActive(false);
+    } catch (e) {
+      if (seq === listSeq.current) pushToast(`더 불러오기 실패: ${e instanceof Error ? e.message : e}`, "scan");
     } finally {
-      setLoading(false);
+      setLoadingMore(false);
     }
-  }, [minScore, sort, keyword, advancedFilter, clusterMode, clusterDistance]);
+  }, [listQuery, pushToast]);
+
+  // 사진 창을 닫는 등 내용만 바뀌었을 때: 검색 결과를 보고 있으면 그대로 두고, 아니면 펼친 만큼 다시 받는다.
+  const refreshList = useCallback(() => {
+    if (searchActive) return;
+    void fetchList(true);
+  }, [searchActive, fetchList]);
 
   // 첫 진입 시 settings에서 임계값 로드
   useEffect(() => {
@@ -148,10 +221,12 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
       void fetchList();
       return;
     }
+    const seq = ++listSeq.current; // 진행 중인 목록 요청의 응답이 검색 결과를 덮지 않게
     setLoading(true);
     setSearchActive(true);
     try {
       const res = await api.photos.search(q, 100);
+      if (seq !== listSeq.current) return;
       // search 응답은 PhotoSummary 호환 — 부족 필드 보강
       const photos: PhotoSummary[] = res.items.map((it) => ({
         type: "photo",
@@ -183,8 +258,11 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
       }));
       setItems(photos);
       setTotal(res.total);
+      setListError(null);
+    } catch (e) {
+      if (seq === listSeq.current) setListError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (seq === listSeq.current) setLoading(false);
     }
   }, [searchQuery, fetchList]);
 
@@ -399,7 +477,7 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
       const r = await api.photos.bulkDelete([...selected]);
       alert(`삭제됨: ${r.deleted}장 (원본 보존)`);
       clearSelection();
-      void fetchList();
+      refreshList();
     } catch (e) {
       alert(`실패: ${e instanceof Error ? e.message : e}`);
     }
@@ -469,7 +547,7 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
           <button className="ghost" onClick={triggerEval}>
             평가 처리
           </button>
-          <button className="ghost" onClick={fetchList}>
+          <button className="ghost" onClick={() => void fetchList()}>
             새로고침
           </button>
           <button className="ghost" onClick={onLogout}>
@@ -499,7 +577,7 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") void fetchList();
+              if (e.key === "Enter") setDebouncedKeyword(keyword);
             }}
             disabled={searchActive}
             style={{ width: "100%" }}
@@ -675,6 +753,15 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
         </div>
       )}
 
+      {listError && (
+        <div className="thumb-warning">
+          <span>⚠️ 목록을 불러오지 못했습니다: {listError}</span>
+          <button className="ghost" onClick={() => void fetchList()}>
+            다시 시도
+          </button>
+        </div>
+      )}
+
       {loading && items.length === 0 ? (
         <div className="empty">불러오는 중...</div>
       ) : items.length === 0 ? (
@@ -709,6 +796,14 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
         </div>
       )}
 
+      {!searchActive && items.length > 0 && items.length < total && (
+        <div style={{ display: "flex", justifyContent: "center", margin: "16px 0 32px" }}>
+          <button className="ghost" disabled={loadingMore} onClick={() => void loadMore()}>
+            {loadingMore ? "불러오는 중..." : `더 보기 (${items.length} / ${total})`}
+          </button>
+        </div>
+      )}
+
       {openCluster && (
         <ClusterDetailModal
           cluster={openCluster}
@@ -727,7 +822,7 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
           photoId={openPhotoId}
           onClose={() => {
             setOpenPhotoId(null);
-            void fetchList();
+            refreshList();
           }}
         />
       )}
@@ -748,7 +843,14 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
         <SettingsPage
           onClose={() => {
             setShowSettings(false);
-            void fetchList();
+            // 설정에서 바꾼 기본 최소 점수를 반영 (값이 같으면 목록만 새로고침)
+            void api.settings
+              .get()
+              .then((st) => {
+                if (st.library_min_score !== minScore) setMinScore(st.library_min_score);
+                else refreshList();
+              })
+              .catch(() => refreshList());
           }}
         />
       )}
