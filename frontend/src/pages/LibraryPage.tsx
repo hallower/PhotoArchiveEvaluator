@@ -61,6 +61,20 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
   const reportBrokenThumb = useCallback((id: number) => {
     setBrokenThumbs((cur) => (cur.has(id) ? cur : new Set(cur).add(id)));
   }, []);
+  // 깨졌던 썸네일이 다시 불러와지면 목록에서 뺀다 (배너 숫자가 줄어든다).
+  const reportThumbLoaded = useCallback((id: number) => {
+    setBrokenThumbs((cur) => {
+      if (!cur.has(id)) return cur;
+      const next = new Set(cur);
+      next.delete(id);
+      return next;
+    });
+  }, []);
+  // 경로 복구 진행 중 깨진 썸네일만 주기적으로 다시 요청 — 다시 연결은 몇 분이면 끝나지만
+  // 이어지는 전체 스캔은 오래 걸리므로, 잡 완료까지 기다리지 않고 고쳐진 것부터 보여준다.
+  const [brokenRetry, setBrokenRetry] = useState(0);
+  const lastBrokenRetry = useRef(0);
+  const BROKEN_RETRY_MS = 30_000;
 
   // 주기 폴링 기준선 — 첫 폴링은 과거 내역으로 토스트를 띄우지 않기 위해 추적
   const seenDoneJobs = useRef<Set<number>>(new Set());
@@ -207,6 +221,10 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
 
     // 경로 복구 완료 감지: 추적 중인 relocate 잡이 모두 끝나면 썸네일을 다시 요청.
     const trackIds = rescanJobIds.current;
+    if (trackIds && trackIds.length > 0 && Date.now() - lastBrokenRetry.current >= BROKEN_RETRY_MS) {
+      lastBrokenRetry.current = Date.now();
+      setBrokenRetry(Date.now()); // 진행 중에도 깨진 썸네일만 다시 시도
+    }
     if (trackIds && trackIds.length > 0) {
       let tracked: ScanJob[] | null = null;
       try {
@@ -669,8 +687,11 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
                 key={`c-${it.cluster_id}`}
                 cluster={it}
                 onClick={() => setOpenCluster(it)}
-                thumbBust={thumbBust}
+                thumbBust={
+                  brokenThumbs.has(it.members[0]?.id) && brokenRetry ? brokenRetry : thumbBust
+                }
                 onThumbError={reportBrokenThumb}
+                onThumbLoad={reportThumbLoaded}
               />
             ) : (
               <Card
@@ -679,8 +700,9 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
                 isSelected={selected.has(it.id)}
                 onToggleSelect={() => toggleSelected(it.id)}
                 onClick={() => setOpenPhotoId(it.id)}
-                thumbBust={thumbBust}
+                thumbBust={brokenThumbs.has(it.id) && brokenRetry ? brokenRetry : thumbBust}
                 onThumbError={reportBrokenThumb}
+                onThumbLoad={reportThumbLoaded}
               />
             ),
           )}
@@ -759,6 +781,7 @@ function Card({
   onToggleSelect,
   thumbBust,
   onThumbError,
+  onThumbLoad,
 }: {
   photo: PhotoSummary;
   isSelected: boolean;
@@ -766,6 +789,7 @@ function Card({
   onToggleSelect: () => void;
   thumbBust?: number;
   onThumbError?: (id: number) => void;
+  onThumbLoad?: (id: number) => void;
 }) {
   const displayScore = photo.final_score ?? photo.score;
   const userOverride = photo.user_score !== null && photo.user_score !== undefined;
@@ -789,6 +813,7 @@ function Card({
         className="thumb"
         loading="lazy"
         onError={() => onThumbError?.(photo.id)}
+        onLoad={() => onThumbLoad?.(photo.id)}
       />
       <div
         onClick={(e) => {
@@ -877,11 +902,13 @@ function ClusterCard({
   onClick,
   thumbBust,
   onThumbError,
+  onThumbLoad,
 }: {
   cluster: ClusterItem;
   onClick: () => void;
   thumbBust?: number;
   onThumbError?: (id: number) => void;
+  onThumbLoad?: (id: number) => void;
 }) {
   const preview = cluster.members[0];
   return (
@@ -921,6 +948,7 @@ function ClusterCard({
           className="thumb"
           loading="lazy"
           onError={() => onThumbError?.(preview.id)}
+          onLoad={() => onThumbLoad?.(preview.id)}
         />
         <div
           style={{
