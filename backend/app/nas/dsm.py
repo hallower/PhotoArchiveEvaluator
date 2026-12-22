@@ -362,7 +362,13 @@ class DSMClient:
             try:
                 files = self.list_folder(folder_path, offset=offset, limit=page)
             except DSMError as exc:
-                if exc.code == _FS_NO_SUCH_FILE:
+                if exc.category == "auth":
+                    raise  # 로그인이 안 되면 나머지 폴더도 다 실패한다 — 스캔을 중단한다
+                if exc.code == _FS_NO_SUCH_FILE and not self._share_available(folder_path):
+                    log.warning("DSM share not available for %s — not treating as deleted", folder_path)
+                    if failed is not None:
+                        failed.append(folder_path)
+                elif exc.code == _FS_NO_SUCH_FILE:
                     # 폴더가 없어졌다(옮기거나 지움) — 오류가 아니라 사실. 사진은 missing 판정에 맡긴다.
                     log.info("DSM folder not found, skipping: %s", folder_path)
                 else:
@@ -381,6 +387,8 @@ class DSMClient:
                         if not suffixes or name.endswith(suffixes):
                             yield item
                 except DSMError as exc:
+                    if exc.category == "auth":
+                        raise
                     log.warning(
                         "skip item %s due to DSM error: %s",
                         item.get("path") or item.get("name"),
@@ -392,6 +400,17 @@ class DSMClient:
             if len(files) < page:
                 break
             offset += page
+
+    def _share_available(self, path: str) -> bool:
+        """path가 속한 공유 폴더가 지금 보이는지. 암호화 공유가 잠겼거나 볼륨이 분리되면
+        그 아래가 전부 '없음'(408)으로 나오므로, 삭제된 것과 구분한다."""
+        share = path.strip("/").split("/", 1)[0].lower()
+        try:
+            return any((s.get("name") or "").lower() == share for s in self.list_shares())
+        except DSMError as exc:
+            if exc.category == "auth":
+                raise
+            return False
 
     def download(self, path: str) -> bytes:
         return self._download_attempt(path, allow_relogin=True)

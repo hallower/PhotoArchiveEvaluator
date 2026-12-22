@@ -33,6 +33,21 @@ class NASNotConfigured(RuntimeError):
     """NAS 주소 또는 비밀번호가 저장돼 있지 않다."""
 
 
+def is_unavailable(exc: BaseException) -> bool:
+    """NAS 자체를 쓸 수 없는 오류인지 — 어떤 파일을 요청해도 실패한다.
+
+    연결이 안 되는 경우만 본다. ReadTimeout은 큰 파일 하나의 문제일 수 있어 포함하지 않는다
+    (NAS가 정말 꺼졌다면 다음 요청은 연결 오류가 된다).
+    """
+    if isinstance(exc, NASNotConfigured):
+        return True
+    if isinstance(exc, DSMError):
+        return exc.category == "auth"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code == 503
+    return isinstance(exc, (httpx.NetworkError, httpx.ConnectTimeout, httpx.PoolTimeout))
+
+
 _lock = threading.Lock()
 _client: DSMClient | None = None
 

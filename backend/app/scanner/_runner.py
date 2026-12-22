@@ -15,11 +15,16 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from ..nas.dsm import DSMError, redact_sid
+from ..nas.session import NASNotConfigured, is_unavailable
 from ..storage.models import EvalJob, Evaluation, ExcludedFile, Photo, PhotoPath, ScanJob
 from .exif import parse_bytes, parse_phash_bytes
 from .walker import FileEntry, Walker
 
 log = logging.getLogger(__name__)
+
+
+# NAS 연결 오류가 연달아 이만큼 나면 스캔을 중단한다. 한두 번은 순간적인 끊김으로 본다.
+_MAX_CONSECUTIVE_UNAVAILABLE = 5
 
 
 def _utc_now() -> datetime:
@@ -28,6 +33,40 @@ def _utc_now() -> datetime:
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _folders_payload(nas_id: str, root: str) -> str:
+    # nas_id 종류를 포함해 retry 시 어느 스캐너로 다시 돌릴지 알 수 있게 한다.
+    kind = "dsm" if nas_id.startswith("dsm:") else "local"
+    return json.dumps([{"kind": kind, "path": str(root)}], ensure_ascii=False)
+
+
+def _clear_failed(session: Session, folders_payload: str) -> None:
+    """같은 폴더의 과거 실패 잡을 정리. 한 폴더에 수백 개씩 쌓이는 것을 방지."""
+    deleted = session.execute(
+        ScanJob.__table__.delete().where(
+            ScanJob.state == "failed",
+            ScanJob.folders == folders_payload,
+        )
+    ).rowcount or 0
+    if deleted:
+        log.info("cleared %d prior failed scan_jobs for folders=%s", deleted, folders_payload)
+
+
+def record_failed_scan(
+    session_factory: Callable[[], Session], nas_id: str, root: str, exc: Exception
+) -> int:
+    """시작도 못 한 스캔(NAS 로그인·연결 실패)을 실패로 남긴다 — 화면에 보이고 자동 재시도되게."""
+    payload = _folders_payload(nas_id, root)
+    with session_factory() as s:
+        _clear_failed(s, payload)
+        job = ScanJob(
+            state="failed", folders=payload, error=redact_sid(str(exc)) or type(exc).__name__,
+            finished_at=_utc_now(),
+        )
+        s.add(job)
+        s.commit()
+        return job.id
 
 
 def run_scan(
@@ -42,20 +81,10 @@ def run_scan(
     """
     log.info("scan start: nas_id=%s root=%s", walker.nas_id, root)
 
-    # folders는 nas_id 정보를 포함해 retry 시 어느 스캐너로 다시 돌릴지 알 수 있게 한다.
-    kind = "dsm" if walker.nas_id.startswith("dsm:") else "local"
-    folders_payload = json.dumps([{"kind": kind, "path": str(root)}], ensure_ascii=False)
+    folders_payload = _folders_payload(walker.nas_id, root)
 
     with session_factory() as s:
-        # 동일 folders로 누적된 과거 실패 잡들을 정리. 한 폴더에 수백 개씩 쌓이는 것을 방지.
-        deleted = s.execute(
-            ScanJob.__table__.delete().where(
-                ScanJob.state == "failed",
-                ScanJob.folders == folders_payload,
-            )
-        ).rowcount or 0
-        if deleted:
-            log.info("cleared %d prior failed scan_jobs for folders=%s", deleted, folders_payload)
+        _clear_failed(s, folders_payload)
         job = ScanJob(state="running", folders=folders_payload)
         s.add(job)
         s.commit()
@@ -68,17 +97,23 @@ def run_scan(
         with session_factory() as s:
             job = s.get(ScanJob, job_id)
             unread: set[str] = set()  # 목록에는 있었지만 읽기 실패 — 파일은 있다
+            unavailable = 0
             for entry in walker.walk(root):
                 try:
                     outcome = _process_file(s, walker, entry)
                 except Exception as exc:  # noqa: BLE001
                     # 파일 하나(손상된 EXIF, 거대한 파노라마, 동시 스캔의 중복 삽입 등) 때문에
-                    # 스캔 전체를 버리지 않는다. NAS 인증 실패는 이후 파일도 다 실패하므로 중단.
-                    if isinstance(exc, DSMError) and exc.category == "auth":
+                    # 스캔 전체를 버리지 않는다. NAS 로그인·연결 실패는 이후 파일도 다 실패하므로 중단.
+                    if isinstance(exc, (DSMError, NASNotConfigured)) and is_unavailable(exc):
+                        raise
+                    unavailable = unavailable + 1 if is_unavailable(exc) else 0
+                    if unavailable >= _MAX_CONSECUTIVE_UNAVAILABLE:
                         raise
                     s.rollback()
                     log.warning("scan: skipping %s: %s", entry.path, redact_sid(str(exc)))
                     outcome = "failed"
+                else:
+                    unavailable = 0
                 job.discovered += 1
                 if outcome == "new":
                     job.new_photos += 1
@@ -97,6 +132,9 @@ def run_scan(
                 log.info("scan %d: marked %d photos missing (not found under %s)", job_id, gone, root)
             job.state = "done"
             job.finished_at = _utc_now()
+            bad_dirs = len(getattr(walker, "failed_dirs", None) or [])
+            if unread or bad_dirs:
+                job.error = f"읽지 못한 파일 {len(unread)}개, 폴더 {bad_dirs}개 — 다음 스캔에서 다시 시도합니다"
             s.commit()
     except Exception as exc:
         log.exception("scan failed")
@@ -104,7 +142,7 @@ def run_scan(
             j = s.get(ScanJob, job_id)
             if j:
                 j.state = "failed"
-                j.error = redact_sid(str(exc))
+                j.error = redact_sid(str(exc)) or type(exc).__name__
                 j.finished_at = _utc_now()
                 s.commit()
         raise
@@ -219,8 +257,7 @@ def _process_file(session: Session, walker: Walker, entry: FileEntry) -> str:
         pp.last_seen_at = _utc_now()
         if pp.photo:
             pp.photo.last_seen_at = _utc_now()
-            if pp.photo.state == "missing":
-                pp.photo.state = "active"
+            reactivate(session, pp.photo)
         return "skipped"
 
     excluded = None
@@ -238,12 +275,7 @@ def _process_file(session: Session, walker: Walker, entry: FileEntry) -> str:
         ):
             return "excluded"
 
-    try:
-        content = walker.read(entry.path)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("read failed %s: %s", entry.path, exc)
-        return "failed"
-
+    content = walker.read(entry.path)  # 읽기 실패는 run_scan이 처리한다
     sha = _sha256(content)
     photo = session.execute(
         select(Photo).where(Photo.sha256 == sha)
@@ -288,8 +320,7 @@ def _process_file(session: Session, walker: Walker, entry: FileEntry) -> str:
         session.flush()
     else:
         photo.last_seen_at = _utc_now()
-        if photo.state == "missing":
-            photo.state = "active"
+        reactivate(session, photo)
 
     if pp is None:
         session.add(
@@ -326,6 +357,15 @@ def _process_file(session: Session, walker: Walker, entry: FileEntry) -> str:
     if not _has_eval_or_pending(session, photo.id):
         _enqueue_basic(session, photo.id, priority=5)
     return "changed"
+
+
+def reactivate(session: Session, photo: Photo) -> None:
+    """사라졌던 사진을 되살린다. 그 사이 평가가 실패로 끝났으면 다시 대기열에 넣는다."""
+    if photo.state != "missing":
+        return
+    photo.state = "active"
+    if not _has_eval_or_pending(session, photo.id):
+        _enqueue_basic(session, photo.id, priority=5)
 
 
 def _is_excluded_content(session: Session, sha: str) -> bool:

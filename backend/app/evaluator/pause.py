@@ -7,10 +7,8 @@ NAS가 꺼졌거나 GPU가 죽었으면 어떤 사진을 넣어도 실패한다.
 
 from __future__ import annotations
 
-import httpx
-
 from ..nas.dsm import DSMError, redact_sid
-from ..nas.session import NASNotConfigured
+from ..nas.session import NASNotConfigured, is_unavailable
 
 NAS_BACKOFF_SEC = 60
 
@@ -33,12 +31,8 @@ def as_pause(exc: BaseException) -> EvaluationPaused | None:
         return EvaluationPaused(f"NAS 설정이 없습니다: {detail}")
     if isinstance(exc, DSMError) and exc.category == "auth":
         return EvaluationPaused(f"NAS에 로그인할 수 없습니다: {detail}")
-    # 연결 자체가 안 되는 경우만. ReadTimeout은 큰 파일 하나의 문제일 수 있어 사진 실패로 센다
-    # (NAS가 정말 꺼졌다면 다음 시도는 연결 오류가 된다).
-    if isinstance(exc, (httpx.NetworkError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+    if is_unavailable(exc):
         return EvaluationPaused(f"NAS에 연결할 수 없습니다: {detail or type(exc).__name__}")
-    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 503:
-        return EvaluationPaused("NAS가 준비되지 않았습니다 (HTTP 503)")
     # CUDA 컨텍스트가 깨지면(launch failure 등) 프로세스가 끝날 때까지 모든 GPU 호출이 실패한다.
     # 메모리 부족("CUDA out of memory")은 큰 사진 하나의 문제일 수 있으므로 여기 포함하지 않는다.
     if isinstance(exc, RuntimeError) and "CUDA error" in str(exc):

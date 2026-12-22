@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 from ..nas.credentials import DSMConfig
 from ..nas.dsm import DSMClient
 from ..nas.session import get_shared_client
-from ._runner import run_scan
+from ._runner import record_failed_scan, run_scan
 from .walker import FileEntry
 
 log = logging.getLogger(__name__)
@@ -115,7 +115,11 @@ class DSMScanner:
             # host 단위 직렬화: 한 번에 하나의 스캔만 walk·download 하도록 (네트워크 부하 제어).
             # 로그인은 프로세스 전역 공유 DSMClient가 1번만 처리한다.
             with host_lock:
-                client = get_shared_client()
+                try:
+                    client = get_shared_client()
+                except Exception as exc:
+                    record_failed_scan(self._session_factory, self.nas_id, root, exc)
+                    raise
                 walker = DSMWalker(client, nas_id=self.nas_id)
                 return run_scan(self._session_factory, walker, root, report=report)
         finally:

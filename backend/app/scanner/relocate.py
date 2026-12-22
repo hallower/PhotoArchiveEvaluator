@@ -34,7 +34,7 @@ from sqlalchemy.orm import Session
 from ..nas.dsm import DSMClient, DSMError, redact_sid
 from ..nas.session import get_shared_client
 from ..storage.models import Photo, PhotoPath, ScanJob
-from ._runner import run_scan
+from ._runner import reactivate, run_scan
 from .dsm import DSMScanner, DSMWalker, _ACTIVE_GUARD, _ACTIVE_SCANS, _get_host_lock, _host_label
 
 log = logging.getLogger(__name__)
@@ -167,8 +167,7 @@ def _relink_folder(
             photo = s.get(Photo, row.photo_id)
             if photo is not None:
                 photo.last_seen_at = now
-                if photo.state == "missing":
-                    photo.state = "active"
+                reactivate(s, photo)
             by_path.pop(row.path, None)
             relinked += 1
         s.commit()

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -135,6 +136,8 @@ def list_folders(
         client = get_shared_client()
     except RuntimeError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    except (DSMError, httpx.HTTPError, OSError) as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, redact_sid(str(exc))) from exc
 
     try:
         if not path:
@@ -160,7 +163,7 @@ def list_folders(
                 for f in files
             ],
         }
-    except DSMError as exc:
+    except (DSMError, httpx.HTTPError) as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, redact_sid(str(exc))) from exc
 
 
