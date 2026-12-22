@@ -47,6 +47,8 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
   const [showSettings, setShowSettings] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchActive, setSearchActive] = useState(false);
+  // 지금 보고 있는 결과의 검색어 (입력창은 그 뒤에 고쳤을 수 있다)
+  const activeQuery = useRef("");
   const [keyword, setKeyword] = useState("");
   // 입력 중에는 매 글자마다 목록을 다시 받지 않도록 잠시 멈췄을 때만 반영한다.
   const [debouncedKeyword, setDebouncedKeyword] = useState("");
@@ -201,12 +203,6 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
     }
   }, [listQuery, pushToast]);
 
-  // 사진 창을 닫는 등 내용만 바뀌었을 때: 검색 결과를 보고 있으면 그대로 두고, 아니면 펼친 만큼 다시 받는다.
-  const refreshList = useCallback(() => {
-    if (searchActive) return;
-    void fetchList(true);
-  }, [searchActive, fetchList]);
-
   // 첫 진입 시 settings에서 임계값 로드
   useEffect(() => {
     void api.settings
@@ -215,8 +211,8 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
       .catch(() => {});
   }, []);
 
-  const runSearch = useCallback(async () => {
-    const q = searchQuery.trim();
+  const runSearch = useCallback(async (query: string) => {
+    const q = query.trim();
     if (!q) {
       setSearchActive(false);
       void fetchList();
@@ -224,10 +220,11 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
     }
     const seq = ++listSeq.current; // 진행 중인 목록 요청의 응답이 검색 결과를 덮지 않게
     setLoading(true);
-    setSearchActive(true);
     try {
       const res = await api.photos.search(q, 100);
       if (seq !== listSeq.current) return;
+      activeQuery.current = q;
+      setSearchActive(true);
       // search 응답은 PhotoSummary 호환 — 부족 필드 보강
       const photos: PhotoSummary[] = res.items.map((it) => ({
         type: "photo",
@@ -249,12 +246,13 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
         score: null,
         raw_score: null,
         eval_model_id: null,
-        prompt_score: it.similarity,
-        prompt_raw: it.similarity,
+        prompt_score: null,
+        prompt_raw: null,
         documentary_score: null,
         documentary_raw: null,
         user_score: null,
-        final_score: it.similarity,
+        final_score: null,
+        similarity: it.similarity,
         thumb_url: it.thumb_url,
       }));
       setItems(photos);
@@ -265,7 +263,13 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
     } finally {
       if (seq === listSeq.current) setLoading(false);
     }
-  }, [searchQuery, fetchList]);
+  }, [fetchList]);
+
+  // 사진 창을 닫거나 삭제하는 등 내용만 바뀌었을 때: 보고 있던 검색 또는 목록을 다시 받는다.
+  const refreshList = useCallback(() => {
+    if (searchActive) void runSearch(activeQuery.current);
+    else void fetchList(true);
+  }, [searchActive, runSearch, fetchList]);
 
   // 평가 큐 + 스캔 잡을 함께 폴링. 새 스캔/평가 완료를 감지하면 토스트로 알림.
   const pollActivity = useCallback(async () => {
@@ -591,7 +595,7 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") void runSearch();
+              if (e.key === "Enter") void runSearch(searchQuery);
             }}
             style={{ width: "100%" }}
           />
@@ -1056,6 +1060,11 @@ function Card({
           {userOverride ? "★ " : ""}
           {displayScore.toFixed(1)}
           <span style={{ opacity: 0.7, fontSize: "0.85em" }}>/100</span>
+        </div>
+      )}
+      {photo.similarity !== undefined && (
+        <div className="score-badge score-1" title="검색어와의 유사도 (AI 점수가 아님)">
+          유사도 {photo.similarity.toFixed(3)}
         </div>
       )}
       {photo.advanced_review_count && photo.advanced_review_count > 0 ? (

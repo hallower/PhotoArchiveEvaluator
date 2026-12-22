@@ -30,6 +30,7 @@ export interface PhotoSummary {
   documentary_score: number | null;
   documentary_raw: number | null;
   user_score: number | null;
+  similarity?: number; // 시맨틱 검색 결과일 때만: 검색어와의 cosine 유사도
   final_score: number | null;
   advanced_review_count?: number;
   thumb_url: string;
