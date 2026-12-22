@@ -1,7 +1,8 @@
 """평가 큐 API.
 
-GET  /api/eval/queue         — 상태별 카운트(pending/in_progress/done/failed)
-POST /api/eval/process       — 백그라운드 워커 1회 트리거
+GET  /api/eval/queue         — 상태별 카운트(pending/in_progress/done/failed)와 멈춘 이유
+POST /api/eval/process       — 쉬고 있는 평가 워커를 바로 깨움
+POST /api/eval/retry-failed  — 평가되지 않은 채 남은 사진을 다시 대기열에 넣음
 GET  /api/eval/reembed       — SigLIP 2 재임베딩 진행 상황
 PUT  /api/eval/reembed       — 재임베딩 일시정지/재개
 """
@@ -16,8 +17,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..auth.dependencies import require_auth
+from ..evaluator import loop as evaluator_loop
 from ..evaluator.rescore import recalibrate_aesthetic, request_rescore
-from ..evaluator.worker import EvaluatorWorker
+from ..evaluator.worker import EvaluatorWorker, count_unevaluated, requeue_unevaluated
 from ..settings_store import (
     DEFAULT_DOCUMENTARY_PROMPT,
     DEFAULT_EVAL_PROMPT,
@@ -54,12 +56,18 @@ def queue_stats(session: Session = Depends(get_session)) -> dict:
     counts.setdefault("pending", 0)
     counts.setdefault("in_progress", 0)
     counts.setdefault("done", 0)
-    counts.setdefault("failed", 0)
-    return counts
+    # failed 잡의 수가 아니라, 실패했거나 누락돼 아직 평가가 없는 사진 수를 보여 준다.
+    # 나중에 성공한 사진과 원본이 사라진 사진의 옛 실패 기록은 사용자가 할 일이 없다.
+    counts["failed"] = count_unevaluated(session)
+    return {**counts, "paused_reason": evaluator_loop.paused_reason()}
 
 
 @router.post("/process", status_code=status.HTTP_202_ACCEPTED)
 def trigger_process(req: _ProcessRequest) -> dict:
+    # 상주 워커가 있으면 깨우기만 한다 — 누를 때마다 스레드를 더하면 설정한 워커 수를 넘는다.
+    if evaluator_loop.is_running():
+        evaluator_loop.wake()
+        return {"queued": True, "max_jobs": req.max_jobs}
     worker = EvaluatorWorker(SessionLocal)
     thread = threading.Thread(
         target=worker.run,
@@ -69,6 +77,13 @@ def trigger_process(req: _ProcessRequest) -> dict:
     )
     thread.start()
     return {"queued": True, "max_jobs": req.max_jobs}
+
+
+@router.post("/retry-failed", status_code=status.HTTP_202_ACCEPTED)
+def retry_failed(session: Session = Depends(get_session)) -> dict:
+    n = requeue_unevaluated(session)
+    evaluator_loop.wake()
+    return {"requeued": n}
 
 
 @router.get("/prompt")

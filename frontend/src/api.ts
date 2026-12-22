@@ -188,7 +188,8 @@ export interface QueueCounts {
   pending: number;
   in_progress: number;
   done: number;
-  failed: number;
+  failed: number; // 실패했거나 누락돼 아직 평가가 없는 사진 수
+  paused_reason: string | null;
 }
 
 export interface ScanJob {
@@ -525,6 +526,7 @@ export const api = {
     queue: () => request<QueueCounts>("GET", "/api/eval/queue"),
     process: (max_jobs: number | null = null) =>
       request<{ queued: boolean }>("POST", "/api/eval/process", { max_jobs }),
+    retryFailed: () => request<{ requeued: number }>("POST", "/api/eval/retry-failed"),
     getPrompt: () =>
       request<{ prompt: string; default: string }>("GET", "/api/eval/prompt"),
     putPrompt: (prompt: string) =>

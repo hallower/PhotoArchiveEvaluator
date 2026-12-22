@@ -28,6 +28,11 @@ from .dsm import DSMClient, DSMError, redact_sid
 
 log = logging.getLogger(__name__)
 
+
+class NASNotConfigured(RuntimeError):
+    """NAS 주소 또는 비밀번호가 저장돼 있지 않다."""
+
+
 _lock = threading.Lock()
 _client: DSMClient | None = None
 
@@ -49,10 +54,10 @@ def _build_logged_in_client() -> DSMClient:
     with SessionLocal() as s:
         config = load_config(s)
     if config is None:
-        raise RuntimeError("NAS not configured — POST /api/nas/setup or scripts.nas_login")
+        raise NASNotConfigured("NAS not configured — POST /api/nas/setup or scripts.nas_login")
     password = load_password(config.username)
     if not password:
-        raise RuntimeError("DSM password missing in OS keyring")
+        raise NASNotConfigured("DSM password missing in OS keyring")
     device_id = load_device_id(config.username)
 
     c = DSMClient(config.base_url)

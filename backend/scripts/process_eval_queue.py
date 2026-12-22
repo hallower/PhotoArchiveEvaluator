@@ -10,6 +10,7 @@ import logging
 
 import click
 
+from app.evaluator.pause import EvaluationPaused
 from app.evaluator.worker import EvaluatorWorker
 from app.storage.db import SessionLocal
 from app.storage.models import Evaluation
@@ -32,7 +33,10 @@ def main(max_jobs: int | None, device: str | None, log_level: str) -> None:
         score_model = AestheticV25(device=device)
 
     worker = EvaluatorWorker(SessionLocal, score_model=score_model)
-    n = worker.run(max_jobs=max_jobs)
+    try:
+        n = worker.run(max_jobs=max_jobs)
+    except EvaluationPaused as exc:
+        raise click.ClickException(f"evaluation stopped: {exc.reason}") from exc
     click.echo(f"\n[+] processed {n} jobs")
 
     with SessionLocal() as s:

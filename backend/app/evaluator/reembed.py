@@ -27,6 +27,7 @@ from ..nas.dsm import DSMError, ThumbnailUnavailable
 from ..nas.session import get_shared_client
 from ..settings_store import get, get_documentary_prompt, get_eval_prompt, set_value
 from ..storage.models import Embedding, Evaluation, Photo, PhotoPath
+from .pause import as_pause
 from .worker import (
     DOCUMENTARY_MODEL_ID,
     DOCUMENTARY_MODEL_VERSION,
@@ -131,18 +132,15 @@ def process_one(worker: EvaluatorWorker, session: Session) -> bool:
         sim = _cos(emb.vector, worker._prompt_text_vector(prompt_text))
         doc_sim = _cos(emb.vector, worker._prompt_text_vector(doc_text))
         tags = worker.tagger.tag_from_embedding(emb.vector)
-    except DSMError as exc:
-        if exc.category == "auth":
-            _queue.requeue(pid)
-            raise
-        log.warning("reembed skipped for photo %d: %s", pid, exc)
-        _queue.done(pid, failed=True)
-        return True
     except FileNotFoundError as exc:
         log.warning("reembed skipped for photo %d: %s", pid, exc)
         _queue.done(pid, failed=True)
         return True
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        pause = as_pause(exc)
+        if pause is not None:  # NAS·GPU 문제 — 이 사진을 건너뛰지 않고 나중에 다시
+            _queue.requeue(pid)
+            raise pause from exc
         log.exception("reembed failed for photo %d", pid)
         _queue.done(pid, failed=True)
         return True

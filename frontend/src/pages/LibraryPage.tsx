@@ -468,6 +468,16 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
     }
   };
 
+  const retryFailedEval = async () => {
+    try {
+      const r = await api.eval.retryFailed();
+      alert(`${r.requeued}장을 다시 평가합니다.`);
+      void pollActivity();
+    } catch (e) {
+      alert(`실패: ${e instanceof Error ? e.message : e}`);
+    }
+  };
+
   const refreshPortfolios = useCallback(() => {
     void api.portfolios.list().then(setPortfolios).catch(() => {});
   }, []);
@@ -711,8 +721,19 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
               <span className="stat-num">{queue.done}</span>
               {queue.failed > 0 && (
                 <span style={{ color: "var(--danger)" }}>
-                  {" "}/ 실패 <span className="stat-num">{queue.failed}</span>
+                  {" "}/ 미평가 <span className="stat-num">{queue.failed}</span>{" "}
+                  <button
+                    className="ghost"
+                    style={{ padding: "1px 6px", fontSize: 11 }}
+                    title="평가에 실패했거나 빠진 사진을 다시 대기열에 넣습니다"
+                    onClick={retryFailedEval}
+                  >
+                    다시 평가
+                  </button>
                 </span>
+              )}
+              {queue.paused_reason && (
+                <div style={{ color: "var(--danger)" }}>평가 멈춤: {queue.paused_reason}</div>
               )}
             </div>
           )}

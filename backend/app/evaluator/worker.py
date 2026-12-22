@@ -20,7 +20,7 @@ from pathlib import Path
 
 import json
 
-from sqlalchemy import select, update
+from sqlalchemy import exists, func, select, update
 from sqlalchemy.orm import Session
 
 from ..ai.gpu import GPU_LOCK
@@ -28,10 +28,11 @@ from ..ai.base import CaptionModel, ScoreModel, TagModel
 from ..ai.embed import EmbeddingModel, cosine_similarity
 from ..ai.embedding_models import ACTIVE as ACTIVE_EMBED
 from ..ai.embedding_models import load_model as load_embed_model
-from ..nas.dsm import DSMError, redact_sid
+from ..nas.dsm import redact_sid
 from ..nas.session import get_shared_client
 from ..settings_store import get_documentary_prompt, get_eval_prompt
-from ..storage.models import Embedding, EvalJob, Evaluation, PhotoPath, PhotoTag, Tag
+from ..storage.models import Embedding, EvalJob, Evaluation, Photo, PhotoPath, PhotoTag, Tag
+from .pause import as_pause
 
 log = logging.getLogger(__name__)
 
@@ -229,24 +230,23 @@ class EvaluatorWorker:
             doc_score = ACTIVE_EMBED.doc_score(doc_sim)
             # 태그는 이미 만들어둔 image embedding으로 cosine — 추가 GPU 호출 없음
             tag_result = self.tagger.tag_from_embedding(image_emb.vector)
-        except DSMError as exc:
-            if exc.category != "auth":
-                return self._mark_failed(session, job, photo_id, exc)
-            # NAS 로그인 실패는 사진 탓이 아님 — 시도 횟수를 돌려주고 잡을 대기열로 되돌린 뒤
-            # 호출자(루프)가 멈추거나 쉬도록 다시 던진다. 다음 잡으로 넘어가 로그인을 반복하지 않음.
-            job.attempts = max(0, job.attempts - 1)
-            job.state = "pending"
-            job.started_at = None
-            job.last_error = str(exc)[:1000]
-            session.commit()
-            raise
         except FileNotFoundError as exc:
             # 파일이 옮겨졌거나 지워짐 — 재시도해도 같은 결과이므로 바로 failed.
             log.warning("eval skipped for photo %d: %s", photo_id, exc)
             job.attempts = max(job.attempts, MAX_ATTEMPTS)
             return self._mark_failed(session, job, photo_id, exc, with_traceback=False)
         except Exception as exc:  # noqa: BLE001
-            return self._mark_failed(session, job, photo_id, exc)
+            pause = as_pause(exc)
+            if pause is None:
+                return self._mark_failed(session, job, photo_id, exc)
+            # NAS 연결·로그인·GPU 문제는 사진 탓이 아님 — 시도 횟수를 돌려주고 잡을 대기열로
+            # 되돌린 뒤 호출자(루프)가 쉬도록 던진다. 다음 잡으로 넘어가면 큐 전체가 실패한다.
+            job.attempts = max(0, job.attempts - 1)
+            job.state = "pending"
+            job.started_at = None
+            job.last_error = pause.reason[:1000]
+            session.commit()
+            raise pause from exc
 
         # 저장 단계도 실패할 수 있다(DB 잠김 타임아웃, 재임베딩과 같은 사진을 동시에 처리해
         # 임베딩 유니크 충돌 등). 예외를 그대로 올리면 잡이 서버 재시작 때까지 in_progress로 남는다.
@@ -404,6 +404,58 @@ def _upsert_embedding(session: Session, photo_id: int, emb) -> None:
                 vector=emb.vector,
             )
         )
+
+
+# prompt/documentary 슬롯이 아닌 평가(미학 점수)가 있어야 "평가됨"으로 본다.
+_SLOT_MODEL_IDS = (PROMPT_MODEL_ID, DOCUMENTARY_MODEL_ID)
+_OPEN_STATES = ("pending", "in_progress")
+
+
+def _unevaluated_filter():
+    """active인데 평가 결과도, 대기 중인 잡도 없는 사진 — 그대로 두면 영영 평가되지 않는다."""
+    return (
+        Photo.state == "active",
+        ~exists().where(
+            Evaluation.photo_id == Photo.id, Evaluation.model_id.notin_(_SLOT_MODEL_IDS)
+        ),
+        Photo.id.notin_(
+            select(EvalJob.photo_id).where(
+                EvalJob.kind == "basic", EvalJob.state.in_(_OPEN_STATES)
+            )
+        ),
+    )
+
+
+def count_unevaluated(session: Session) -> int:
+    return session.execute(
+        select(func.count()).select_from(Photo).where(*_unevaluated_filter())
+    ).scalar_one()
+
+
+def requeue_unevaluated(session: Session) -> int:
+    """평가되지 않은 채 남은 사진을 다시 대기열에 넣는다. 실패한 잡이 있으면 그 잡을 되살린다."""
+    ids = list(session.execute(select(Photo.id).where(*_unevaluated_filter())).scalars())
+    if not ids:
+        return 0
+    failed: dict[int, EvalJob] = {}
+    for job in session.execute(
+        select(EvalJob)
+        .where(EvalJob.kind == "basic", EvalJob.state == "failed")
+        .order_by(EvalJob.id)
+    ).scalars():
+        failed[job.photo_id] = job  # 가장 최근 것이 남는다
+    for pid in ids:
+        job = failed.get(pid)
+        if job is None:
+            session.add(EvalJob(photo_id=pid, kind="basic", state="pending", priority=5))
+            continue
+        job.state = "pending"
+        job.attempts = 0
+        job.last_error = None
+        job.started_at = None
+        job.finished_at = None
+    session.commit()
+    return len(ids)
 
 
 def recover_pending(session: Session) -> int:
