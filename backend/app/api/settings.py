@@ -23,15 +23,18 @@ from ..ai.remote import keys as api_keys
 from ..settings_store import (
     BACKUP_AUTO_DAYS,
     DEFAULT_ADVANCED_PROMPT,
+    DEFAULT_DOCUMENTARY_PROMPT,
     DEFAULT_EVAL_PROMPT,
     DEFAULT_EXTERNAL_MODEL,
     DEFAULT_MAX_WORKERS,
     DEFAULT_MIN_SCORE,
+    EVAL_DOCUMENTARY_PROMPT,
     EVAL_PROMPT,
     MAX_ALLOWED_WORKERS,
     SCAN_DSM_PATHS,
     SCAN_LOCAL_PATHS,
     get_backup_auto_days,
+    get_documentary_prompt,
     get_eval_prompt,
     get_external_allow_send,
     get_external_default_model,
@@ -58,6 +61,7 @@ router = APIRouter(
 
 class _SettingsUpdate(BaseModel):
     eval_prompt: str | None = None
+    documentary_prompt: str | None = None
     library_min_score: float | None = Field(default=None, ge=0.0, le=100.0)
     scan_local_paths: list[str] | None = None
     scan_dsm_paths: list[str] | None = None
@@ -78,6 +82,8 @@ def get_settings(session: Session = Depends(get_session)) -> dict:
     return {
         "eval_prompt": get_eval_prompt(session),
         "default_eval_prompt": DEFAULT_EVAL_PROMPT,
+        "documentary_prompt": get_documentary_prompt(session),
+        "default_documentary_prompt": DEFAULT_DOCUMENTARY_PROMPT,
         "library_min_score": get_min_score(session),
         "default_library_min_score": DEFAULT_MIN_SCORE,
         "scan_local_paths": get_paths_list(session, SCAN_LOCAL_PATHS),
@@ -107,6 +113,13 @@ def put_settings(
             set_value(session, EVAL_PROMPT, text)
             prompt_changed = True
 
+    documentary_changed = False
+    if body.documentary_prompt is not None:
+        text = body.documentary_prompt.strip() or DEFAULT_DOCUMENTARY_PROMPT
+        if text != get_documentary_prompt(session):
+            set_value(session, EVAL_DOCUMENTARY_PROMPT, text)
+            documentary_changed = True
+
     if body.library_min_score is not None:
         set_min_score(session, body.library_min_score)
 
@@ -134,8 +147,10 @@ def put_settings(
     # prompt가 바뀌었으면 백그라운드 재평가 큐
     if prompt_changed:
         request_rescore("prompt")
+    if documentary_changed:
+        request_rescore("documentary")
 
-    return {"ok": True, "prompt_rescored": prompt_changed}
+    return {"ok": True, "prompt_rescored": prompt_changed or documentary_changed}
 
 
 @router.get("/scanned-paths")

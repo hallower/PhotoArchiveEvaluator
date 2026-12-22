@@ -156,6 +156,12 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
 
   const update = (patch: Partial<AppSettings>) => setS({ ...s, ...patch });
 
+  // 키 등록 상태만 갱신한다 — 전체를 다시 받으면 아직 저장하지 않은 입력이 사라진다.
+  const reloadProviders = async () => {
+    const { configured_api_providers } = await api.settings.get();
+    setS((cur) => cur && { ...cur, configured_api_providers });
+  };
+
   const save = async () => {
     setBusy(true);
     setError(null);
@@ -163,6 +169,7 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
     try {
       const r = await api.settings.put({
         eval_prompt: s.eval_prompt,
+        documentary_prompt: s.documentary_prompt,
         library_min_score: s.library_min_score,
         eval_max_workers: s.eval_max_workers,
         scan_local_paths: s.scan_local_paths,
@@ -296,6 +303,26 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
             className="ghost"
             style={{ marginTop: 6, alignSelf: "flex-start" }}
             onClick={() => update({ eval_prompt: s.default_eval_prompt })}
+          >
+            기본값으로 복원
+          </button>
+        </Section>
+
+        <Section title="다큐멘터리 prompt">
+          <p style={{ color: "var(--text-dim)", fontSize: 12, margin: "0 0 8px 0" }}>
+            다큐멘터리 점수(DOC)의 기준입니다. 저장 시 기존 임베딩으로 즉시 재평가됩니다.
+          </p>
+          <textarea
+            value={s.documentary_prompt}
+            onChange={(e) => update({ documentary_prompt: e.target.value })}
+            rows={4}
+            style={textareaStyle}
+          />
+          <button
+            type="button"
+            className="ghost"
+            style={{ marginTop: 6, alignSelf: "flex-start" }}
+            onClick={() => update({ documentary_prompt: s.default_documentary_prompt })}
           >
             기본값으로 복원
           </button>
@@ -470,21 +497,21 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
               label="Anthropic API 키"
               isSet={s.configured_api_providers.includes("anthropic")}
               placeholder="sk-ant-..."
-              onChange={() => api.settings.get().then(setS)}
+              onChange={reloadProviders}
             />
             <ApiKeyEditor
               provider="openai"
               label="OpenAI API 키"
               isSet={s.configured_api_providers.includes("openai")}
               placeholder="sk-..."
-              onChange={() => api.settings.get().then(setS)}
+              onChange={reloadProviders}
             />
             <ApiKeyEditor
               provider="google"
               label="Google Gemini API 키"
               isSet={s.configured_api_providers.includes("google")}
               placeholder="AIza..."
-              onChange={() => api.settings.get().then(setS)}
+              onChange={reloadProviders}
             />
           </div>
         </Section>
@@ -715,6 +742,8 @@ function ReembedSection() {
     setBusy(true);
     try {
       setSt(await api.eval.setReembed(!st.enabled));
+    } catch (e) {
+      window.alert(`실패: ${e instanceof Error ? e.message : e}`);
     } finally {
       setBusy(false);
     }
@@ -885,7 +914,7 @@ function ApiKeyEditor({
   provider: string;
   label: string;
   isSet: boolean;
-  onChange: () => void;
+  onChange: () => Promise<void>;
   placeholder?: string;
 }) {
   const [draft, setDraft] = useState("");
@@ -897,7 +926,9 @@ function ApiKeyEditor({
     try {
       await api.settings.putApiKey(provider, draft.trim());
       setDraft("");
-      onChange();
+      await onChange();
+    } catch (e) {
+      window.alert(`키를 저장하지 못했습니다: ${e instanceof Error ? e.message : e}`);
     } finally {
       setBusy(false);
     }
@@ -907,7 +938,9 @@ function ApiKeyEditor({
     setBusy(true);
     try {
       await api.settings.deleteApiKey(provider);
-      onChange();
+      await onChange();
+    } catch (e) {
+      window.alert(`키를 제거하지 못했습니다: ${e instanceof Error ? e.message : e}`);
     } finally {
       setBusy(false);
     }

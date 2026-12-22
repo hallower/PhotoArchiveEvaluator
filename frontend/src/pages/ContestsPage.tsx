@@ -167,9 +167,9 @@ function ContestCreate({
             className="ghost"
             onClick={analyze}
             disabled={busy || info.trim().length < 10}
-            title="외부 API consent + Anthropic 키가 설정에 등록되어 있어야 함"
+            title="설정에서 외부 전송을 허용하고 기본 모델의 API 키를 등록해야 합니다"
           >
-            AI로 주제 추출 (Claude)
+            AI로 주제 추출
           </button>
         </div>
 
@@ -213,9 +213,16 @@ function ContestDetail({
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [busy, setBusy] = useState(false);
   const [topN, setTopN] = useState(10);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const load = (n: number = topN) =>
-    api.contests.matches(contestId, n).then(setData).catch(() => setData(null));
+    api.contests
+      .matches(contestId, n)
+      .then((r) => {
+        setData(r);
+        setLoadError(null);
+      })
+      .catch((e) => setLoadError(e instanceof Error ? e.message : String(e)));
 
   useEffect(() => {
     void load(topN);
@@ -237,6 +244,8 @@ function ContestDetail({
     try {
       await api.contests.remove(data.contest.id);
       onClose();
+    } catch (e) {
+      alert(`삭제하지 못했습니다: ${e instanceof Error ? e.message : e}`);
     } finally {
       setBusy(false);
     }
@@ -254,6 +263,8 @@ function ContestDetail({
       await api.contests.makePortfolio(data.contest.id, name.trim(), [...selected]);
       alert(`포트폴리오 "${name}" 생성 (${selected.size}장)`);
       setSelected(new Set());
+    } catch (e) {
+      alert(`포트폴리오를 만들지 못했습니다: ${e instanceof Error ? e.message : e}`);
     } finally {
       setBusy(false);
     }
@@ -262,7 +273,9 @@ function ContestDetail({
   if (!data) {
     return (
       <div className="modal-bg" onClick={onClose} style={{ zIndex: 200 }}>
-        <div className="empty">로딩 중...</div>
+        <div className="empty">
+          {loadError ? `공모전을 불러오지 못했습니다: ${loadError}` : "로딩 중..."}
+        </div>
       </div>
     );
   }
@@ -314,6 +327,12 @@ function ContestDetail({
             선택 사진을 포트폴리오로
           </button>
         </div>
+
+        {loadError && (
+          <div style={{ color: "var(--danger)", marginTop: 10, fontSize: 12 }}>
+            다시 불러오지 못했습니다: {loadError}
+          </div>
+        )}
 
         {data.note && (
           <div style={{ color: "var(--text-dim)", padding: 20, textAlign: "center" }}>

@@ -39,6 +39,8 @@ export interface PhotoSummary {
 export interface AppSettings {
   eval_prompt: string;
   default_eval_prompt: string;
+  documentary_prompt: string;
+  default_documentary_prompt: string;
   library_min_score: number;
   default_library_min_score: number;
   scan_local_paths: string[];
@@ -481,6 +483,7 @@ export const api = {
       }>("GET", "/api/settings/scanned-paths"),
     put: (patch: Partial<{
       eval_prompt: string;
+      documentary_prompt: string;
       library_min_score: number;
       scan_local_paths: string[];
       scan_dsm_paths: string[];

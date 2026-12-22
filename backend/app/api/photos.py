@@ -555,7 +555,8 @@ def set_user_score(
     ).scalar_one_or_none()
     if existing:
         existing.score = body.score
-        existing.note = body.note
+        if "note" in body.model_fields_set:  # 점수만 보낸 요청이 메모를 지우지 않게
+            existing.note = body.note
     else:
         session.add(UserScore(photo_id=photo_id, score=body.score, note=body.note))
     session.commit()

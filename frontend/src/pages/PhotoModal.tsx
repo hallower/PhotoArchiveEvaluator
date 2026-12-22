@@ -460,10 +460,7 @@ export function PhotoModal({
         <AdvancedReviewDialog
           photoId={photoId}
           onClose={() => setShowAdvanced(false)}
-          onDone={() => {
-            setShowAdvanced(false);
-            void loadReviews();
-          }}
+          onDone={() => void loadReviews()}
         />
       )}
 
@@ -471,10 +468,7 @@ export function PhotoModal({
         <DocumentaryPanelDialog
           photoId={photoId}
           onClose={() => setShowPanel(false)}
-          onDone={() => {
-            setShowPanel(false);
-            void loadReviews();
-          }}
+          onDone={() => void loadReviews()}
         />
       )}
 
@@ -774,8 +768,7 @@ function AdvancedReviewDialog({
     try {
       const r = await api.advanced.review(photoId, prompt, model);
       setResponse(r.response);
-      // 약간 후 닫기 — 사용자가 결과를 읽을 시간
-      setTimeout(onDone, 1500);
+      onDone(); // 이력만 갱신한다 — 결과는 사용자가 닫을 때까지 보여준다
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -796,7 +789,7 @@ function AdvancedReviewDialog({
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        <h3 style={{ margin: "0 0 12px 0" }}>고급 평가 (Claude vision)</h3>
+        <h3 style={{ margin: "0 0 12px 0" }}>고급 평가</h3>
 
         <label style={{ color: "var(--text-dim)", fontSize: 12, marginBottom: 4 }}>모델</label>
         <select value={model} onChange={(e) => setModel(e.target.value)} disabled={busy}>
@@ -865,7 +858,7 @@ function AdvancedReviewDialog({
               borderRadius: 4,
               fontSize: 12,
               whiteSpace: "pre-wrap",
-              maxHeight: 200,
+              maxHeight: 360,
               overflowY: "auto",
             }}
           >
@@ -887,9 +880,11 @@ function AdvancedReviewDialog({
             marginTop: 14,
           }}
         >
-          <button className="ghost" onClick={onClose} disabled={busy}>취소</button>
+          <button className="ghost" onClick={onClose} disabled={busy}>
+            {response ? "닫기" : "취소"}
+          </button>
           <button onClick={run} disabled={busy || !prompt.trim()}>
-            {busy ? "분석 중..." : "고급 평가 실행"}
+            {busy ? "분석 중..." : response ? "다시 평가" : "고급 평가 실행"}
           </button>
         </div>
       </div>
@@ -918,9 +913,17 @@ function UserScoreEditor({
     if (draft.trim() === "") return;
     const v = parseFloat(draft);
     if (Number.isNaN(v)) return;
-    const clamped = Math.max(0, Math.min(100, v));
-    onSet(parseFloat(clamped.toFixed(3)));
+    const next = parseFloat(Math.max(0, Math.min(100, v)).toFixed(3));
+    if (current !== null && next.toFixed(3) === current.toFixed(3)) return; // 바뀐 것이 없다
+    onSet(next);
   };
+
+  const choose = (v: number | null) => {
+    setDraft(v === null ? "" : v.toFixed(3));
+    onSet(v);
+  };
+  // 버튼을 누를 때 입력창이 먼저 blur되면 입력 중이던 값이 저장되면서 버튼이 비활성화돼 클릭이 무시된다.
+  const keepFocus = (e: React.MouseEvent) => e.preventDefault();
 
   const presets = [50, 70, 80, 90, 100];
 
@@ -946,7 +949,8 @@ function UserScoreEditor({
         <button
           key={v}
           type="button"
-          onClick={() => onSet(v)}
+          onMouseDown={keepFocus}
+          onClick={() => choose(v)}
           disabled={disabled}
           style={{
             padding: "2px 6px",
@@ -962,7 +966,8 @@ function UserScoreEditor({
       {current !== null && (
         <button
           type="button"
-          onClick={() => onSet(null)}
+          onMouseDown={keepFocus}
+          onClick={() => choose(null)}
           disabled={disabled}
           style={{
             padding: "2px 8px",
@@ -1057,8 +1062,7 @@ function DocumentaryPanelDialog({
         model || null,
       );
       setResults(r.results);
-      // 잠시 후 자동으로 부모에 알리고 닫음 (이력에 추가됨)
-      setTimeout(onDone, 1800);
+      onDone();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1206,7 +1210,7 @@ function DocumentaryPanelDialog({
           }}
         >
           <button className="ghost" onClick={onClose} disabled={busy}>
-            취소
+            {results ? "닫기" : "취소"}
           </button>
           <button onClick={run} disabled={busy || selected.size === 0}>
             {busy ? "평가 중..." : `${selected.size}명에게 평가 요청`}
