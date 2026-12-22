@@ -40,6 +40,7 @@ Examples:
 First-time setup (one-shot):
   python3 -m venv backend/.venv
   backend/.venv/bin/pip install -e backend
+  backend/.venv/bin/pip install git+https://github.com/discus0434/aesthetic-predictor-v2-5.git
   (cd frontend && npm install)
 
 EOF
@@ -72,6 +73,7 @@ if [ ! -x "backend/.venv/bin/python" ]; then
   echo "ERROR: backend/.venv 가 없습니다. 다음을 먼저 실행하세요:" >&2
   echo "  python3 -m venv backend/.venv" >&2
   echo "  backend/.venv/bin/pip install -e backend" >&2
+  echo "  backend/.venv/bin/pip install git+https://github.com/discus0434/aesthetic-predictor-v2-5.git" >&2
   exit 1
 fi
 
@@ -93,7 +95,11 @@ else
   echo "[build] 건너뜀 (--no-build)"
 fi
 
-# ── 4. 선택적 rescore (uvicorn 시작 전 1회) ─────────────────
+# ── 4. DB 스키마 (이미 최신이면 아무 일도 안 함) ─────────────
+echo "[db] 마이그레이션 적용…"
+(cd backend && ./.venv/bin/python -m alembic upgrade head)
+
+# ── 5. 선택적 rescore (uvicorn 시작 전 1회) ─────────────────
 if [ "$RESCORE_DOC" -eq 1 ]; then
   echo "[rescore] documentary coverage (CLIP 모델 ~10초 로드)…"
   (cd backend && ./.venv/bin/python -c "
@@ -111,7 +117,7 @@ print('  added rows:', rescore_prompt(SessionLocal))
 ")
 fi
 
-# ── 5. uvicorn ───────────────────────────────────────────────
+# ── 6. uvicorn ───────────────────────────────────────────────
 HOST="${PAE_HOST:-0.0.0.0}"
 PORT="${PAE_PORT:-8770}"
 if [ "$DO_SCAN" -eq 1 ]; then

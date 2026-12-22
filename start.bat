@@ -37,6 +37,7 @@ if not exist "backend\.venv\Scripts\python.exe" (
   echo ERROR: backend\.venv not found. Run setup first: 1>&2
   echo   python -m venv backend\.venv 1>&2
   echo   backend\.venv\Scripts\pip install -e backend 1>&2
+  echo   backend\.venv\Scripts\pip install git+https://github.com/discus0434/aesthetic-predictor-v2-5.git 1>&2
   exit /b 1
 )
 
@@ -72,7 +73,18 @@ if "%DO_BUILD%"=="1" (
   echo [build] skipped ^(--no-build^)
 )
 
-REM ── 4. optional rescore tasks (one-shot, before uvicorn) ─────
+REM ── 4. database schema (no-op when already current) ─────────
+echo [db] applying migrations...
+pushd backend
+.\.venv\Scripts\python.exe -m alembic upgrade head
+if errorlevel 1 (
+  popd
+  echo ERROR: database migration failed 1>&2
+  exit /b 1
+)
+popd
+
+REM ── 5. optional rescore tasks (one-shot, before uvicorn) ─────
 if "%RESCORE_DOC%"=="1" (
   echo [rescore] documentary coverage ^(may load CLIP model ~10s^)...
   pushd backend
@@ -96,7 +108,7 @@ if "%RESCORE_PROMPT%"=="1" (
   popd
 )
 
-REM ── 5. uvicorn ───────────────────────────────────────────────
+REM ── 6. uvicorn ───────────────────────────────────────────────
 if "%PAE_HOST%"=="" set PAE_HOST=0.0.0.0
 if "%PAE_PORT%"=="" set PAE_PORT=8770
 if "%DO_SCAN%"=="1" (
@@ -138,6 +150,8 @@ echo Environment variables:
 echo   PAE_HOST   bind host (default 0.0.0.0; LAN access)
 echo   PAE_PORT   bind port (default 8770)
 echo.
+echo The database schema is updated automatically on every start.
+echo.
 echo Examples:
 echo   start.bat
 echo   start.bat --no-build
@@ -147,6 +161,7 @@ echo.
 echo First-time setup (one-shot):
 echo   python -m venv backend\.venv
 echo   backend\.venv\Scripts\pip install -e backend
+echo   backend\.venv\Scripts\pip install git+https://github.com/discus0434/aesthetic-predictor-v2-5.git
 echo   pushd frontend ^&^& npm install ^&^& popd
 echo.
 exit /b 0

@@ -151,7 +151,7 @@ class EvalJob(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    photo_id: Mapped[int] = mapped_column(ForeignKey("photos.id", ondelete="CASCADE"))
+    photo_id: Mapped[int] = mapped_column(ForeignKey("photos.id", ondelete="CASCADE"), index=True)
     kind: Mapped[str]  # 'basic' | 'advanced'
     priority: Mapped[int] = mapped_column(default=0)
     state: Mapped[str]  # pending | in_progress | done | failed
@@ -215,7 +215,7 @@ class PortfolioItem(Base):
         ForeignKey("portfolios.id", ondelete="CASCADE"), primary_key=True
     )
     photo_id: Mapped[int] = mapped_column(
-        ForeignKey("photos.id", ondelete="CASCADE"), primary_key=True
+        ForeignKey("photos.id", ondelete="CASCADE"), primary_key=True, index=True
     )
     source: Mapped[str] = mapped_column(default="manual")  # 'manual' | 'ai_suggested'
     confirmed: Mapped[int] = mapped_column(default=1)  # AI 추천 후 사용자 확정 여부
@@ -252,7 +252,7 @@ class ApiCost(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     model_id: Mapped[str]
     photo_id: Mapped[int | None] = mapped_column(
-        ForeignKey("photos.id", ondelete="SET NULL"), default=None
+        ForeignKey("photos.id", ondelete="SET NULL"), default=None, index=True
     )
     cost_usd: Mapped[float]
     tokens_in: Mapped[int | None] = mapped_column(default=None)

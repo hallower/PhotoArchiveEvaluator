@@ -12,6 +12,7 @@ authors = [{ name = "hallower" }]
 dependencies = [
     "torch>=2.4",
     "transformers>=4.45",
+    "numpy>=2.0",  # np.bitwise_count
     "pillow>=10.0",
     "click>=8.1",
     "tqdm>=4.66",

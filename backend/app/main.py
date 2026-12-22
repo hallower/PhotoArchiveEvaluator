@@ -36,7 +36,8 @@ from .config import settings
 from .evaluator import loop as evaluator_loop
 from .evaluator.rescore import recalibrate_aesthetic
 from .evaluator.worker import recover_pending
-from .storage.db import SessionLocal
+from .storage.db import SessionLocal, engine
+from .storage.schema import ensure_current
 
 
 def _setup_logging() -> None:
@@ -82,6 +83,7 @@ async def lifespan(app: FastAPI):
     settings.thumb_dir.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger(__name__)
     logger.info("startup: data_dir=%s db_url=%s", settings.data_dir, settings.db_url)
+    ensure_current(engine)
     # 비정상 종료된 in_progress 잡을 pending으로 복구 (SPEC §5.2)
     with SessionLocal() as session:
         recovered = recover_pending(session)
