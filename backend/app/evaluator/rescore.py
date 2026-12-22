@@ -14,7 +14,7 @@ import logging
 import threading
 from collections.abc import Callable
 
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
 from ..ai.gpu import GPU_LOCK
@@ -284,24 +284,22 @@ def recalibrate_aesthetic(session_factory: Callable[[], Session]) -> int:
     정규화 공식이 바뀌었을 때 모델을 다시 돌리지 않고 DB만 업데이트하는 용도.
     raw_score가 None인 행은 건드리지 않는다. 변경된 행 수 반환.
     """
-    updated = 0
     with session_factory() as s:
-        rows = (
-            s.execute(
-                select(Evaluation)
-                .where(
-                    Evaluation.model_id == AESTHETIC_MODEL_ID,
-                    Evaluation.raw_score.is_not(None),
-                )
+        # 시작할 때마다 10만 행 넘게 훑으므로 필요한 컬럼만 읽는다.
+        rows = s.execute(
+            select(Evaluation.id, Evaluation.raw_score, Evaluation.ai_score).where(
+                Evaluation.model_id == AESTHETIC_MODEL_ID,
+                Evaluation.raw_score.is_not(None),
             )
-            .scalars()
-            .all()
-        )
-        for ev in rows:
-            new_score = aesthetic_normalize(float(ev.raw_score))
-            if ev.ai_score != new_score:
-                ev.ai_score = new_score
-                updated += 1
-        s.commit()
+        ).all()
+        changed = [
+            {"id": r.id, "ai_score": new}
+            for r in rows
+            if (new := aesthetic_normalize(float(r.raw_score))) != r.ai_score
+        ]
+        if changed:
+            s.execute(update(Evaluation), changed)
+            s.commit()
+        updated = len(changed)
     log.info("aesthetic recalibrate: updated=%d evaluations", updated)
     return updated

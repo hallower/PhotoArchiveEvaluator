@@ -8,13 +8,12 @@ prompt → 1-5 정규화 공식은 evaluator/worker.py의 _prompt_score 참조.
 
 from __future__ import annotations
 
-import io
-
 import numpy as np
 import torch
-from PIL import Image, ImageOps
+from PIL.Image import Image
 
 from ..embed import EmbeddingResult
+from ..image import open_rgb
 
 MODEL_NAME = "openai/clip-vit-large-patch14"
 MODEL_ID = "clip"
@@ -40,10 +39,8 @@ class CLIPLocal:
         )
         self._processor = CLIPProcessor.from_pretrained(MODEL_NAME)
 
-    def embed_image(self, image: bytes) -> EmbeddingResult:
-        with Image.open(io.BytesIO(image)) as img:
-            img = ImageOps.exif_transpose(img).convert("RGB")
-            inputs = self._processor(images=img, return_tensors="pt")
+    def embed_image(self, image: bytes | Image) -> EmbeddingResult:
+        inputs = self._processor(images=open_rgb(image), return_tensors="pt")
         pixel_values = inputs["pixel_values"].to(self.dtype).to(self.device)
 
         with torch.inference_mode():

@@ -23,12 +23,11 @@ raw_score는 항상 보존하므로 추후 사용자 라이브러리에 맞춘 �
 
 from __future__ import annotations
 
-import io
-
 import torch
-from PIL import Image, ImageOps
+from PIL.Image import Image
 
 from ..base import ScoreResult
+from ..image import open_rgb
 
 MODEL_ID = "aesthetic-predictor-v2.5"
 MODEL_VERSION = "siglip-so400m-patch14-384"
@@ -69,11 +68,8 @@ class AestheticV25:
         self._model = model.to(self.dtype).to(self.device).eval()
         self._preprocessor = preprocessor
 
-    def score(self, image: bytes) -> ScoreResult:
-        with Image.open(io.BytesIO(image)) as img:
-            # EXIF Orientation을 적용해 회전된 사진을 똑바로 평가한다.
-            img = ImageOps.exif_transpose(img).convert("RGB")
-            pixel_values = self._preprocessor(images=img, return_tensors="pt").pixel_values
+    def score(self, image: bytes | Image) -> ScoreResult:
+        pixel_values = self._preprocessor(images=open_rgb(image), return_tensors="pt").pixel_values
 
         pixel_values = pixel_values.to(self.dtype).to(self.device)
 

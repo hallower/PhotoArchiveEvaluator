@@ -9,13 +9,13 @@ Florence-2는 transformers 5.x에서 forced_bos_token_id 호환성 문제로 사
 
 from __future__ import annotations
 
-import io
 import logging
 
 import torch
-from PIL import Image, ImageOps
+from PIL.Image import Image
 
 from ..base import CaptionResult
+from ..image import open_rgb
 
 log = logging.getLogger(__name__)
 
@@ -42,10 +42,8 @@ class BlipCaption:
             .eval()
         )
 
-    def caption(self, image: bytes) -> CaptionResult:
-        with Image.open(io.BytesIO(image)) as img:
-            img = ImageOps.exif_transpose(img).convert("RGB")
-            inputs = self._processor(images=img, return_tensors="pt")
+    def caption(self, image: bytes | Image) -> CaptionResult:
+        inputs = self._processor(images=open_rgb(image), return_tensors="pt")
 
         pixel_values = inputs["pixel_values"].to(self.dtype).to(self.device)
 

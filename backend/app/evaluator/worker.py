@@ -24,6 +24,7 @@ from sqlalchemy import exists, func, select, update
 from sqlalchemy.orm import Session
 
 from ..ai.gpu import GPU_LOCK
+from ..ai.image import open_rgb
 from ..ai.base import CaptionModel, ScoreModel, TagModel
 from ..ai.embed import EmbeddingModel, cosine_similarity
 from ..ai.embedding_models import ACTIVE as ACTIVE_EMBED
@@ -212,12 +213,13 @@ class EvaluatorWorker:
 
         try:
             # I/O — lock 밖에서 병렬 (다운로드는 워커 간 동시 진행)
-            content = self._read_for_photo(session, photo_id)
+            # 디코딩도 여기서 한 번만 — 모델마다 따로 풀면 그동안 GPU lock을 붙잡고 있게 된다.
+            image = open_rgb(self._read_for_photo(session, photo_id))
             # GPU 직렬화 — 단일 GPU에서 model forward가 racing하지 않게 lock
             with _gpu_lock:
-                score_result = self.model.score(content)
-                image_emb = self.embed.embed_image(content)
-                caption_result = self.captioner.caption(content)
+                score_result = self.model.score(image)
+                image_emb = self.embed.embed_image(image)
+                caption_result = self.captioner.caption(image)
             # CPU/DB — lock 밖
             prompt_text = get_eval_prompt(session)
             text_vec = self._prompt_text_vector(prompt_text)

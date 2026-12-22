@@ -60,6 +60,8 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
   const [advancedFilter, setAdvancedFilter] = useState<"all" | "with" | "without">("all");
   const [clusterMode, setClusterMode] = useState(true);
   const [clusterDistance, setClusterDistance] = useState<number>(8);
+  // 슬라이더를 끄는 동안 값마다 다시 묶지 않도록(전체 보기는 수 초 걸린다) 멈춘 뒤에 반영한다.
+  const [debouncedDistance, setDebouncedDistance] = useState<number>(8);
   const [selected, setSelectedSet] = useState<Set<number>>(new Set());
   const [showPortfolios, setShowPortfolios] = useState(false);
   const [portfolios, setPortfolios] = useState<PortfolioSummary[]>([]);
@@ -135,6 +137,11 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
   }, [keyword]);
 
   useEffect(() => {
+    const t = setTimeout(() => setDebouncedDistance(clusterDistance), 400);
+    return () => clearTimeout(t);
+  }, [clusterDistance]);
+
+  useEffect(() => {
     itemsLen.current = items.length;
   }, [items]);
 
@@ -146,9 +153,9 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
       has_advanced:
         advancedFilter === "with" ? true : advancedFilter === "without" ? false : undefined,
       cluster: clusterMode || undefined,
-      cluster_distance: clusterMode ? clusterDistance : undefined,
+      cluster_distance: clusterMode ? debouncedDistance : undefined,
     }),
-    [minScore, sort, debouncedKeyword, advancedFilter, clusterMode, clusterDistance],
+    [minScore, sort, debouncedKeyword, advancedFilter, clusterMode, debouncedDistance],
   );
 
   // 조건이 바뀌면 선택을 비운다 — 화면에서 사라진 사진이 일괄 삭제·추가 대상에 남지 않게.

@@ -9,13 +9,12 @@ RTX 4050 6GB에서 fp16 약 2.1GB VRAM, 장당 ~65ms.
 
 from __future__ import annotations
 
-import io
-
 import numpy as np
 import torch
-from PIL import Image, ImageOps
+from PIL.Image import Image
 
 from ..embed import EmbeddingResult
+from ..image import open_rgb
 
 MODEL_NAME = "google/siglip2-so400m-patch14-384"
 MODEL_ID = "siglip2"
@@ -45,10 +44,8 @@ class SigLIP2Local:
         )
         self._processor = AutoProcessor.from_pretrained(MODEL_NAME)
 
-    def embed_image(self, image: bytes) -> EmbeddingResult:
-        with Image.open(io.BytesIO(image)) as img:
-            img = ImageOps.exif_transpose(img).convert("RGB")
-            inputs = self._processor(images=img, return_tensors="pt")
+    def embed_image(self, image: bytes | Image) -> EmbeddingResult:
+        inputs = self._processor(images=open_rgb(image), return_tensors="pt")
         pixel_values = inputs["pixel_values"].to(self.device, self.dtype)
         with torch.inference_mode():
             features = _features(self._model.get_image_features(pixel_values=pixel_values))

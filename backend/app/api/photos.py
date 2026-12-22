@@ -255,7 +255,7 @@ def list_photos(
     def _final_or_zero(r) -> float:
         return float(r.final_score) if r.final_score is not None else 0.0
 
-    items_full: list[dict] = []
+    clusters: list[tuple[int, list]] = []  # (root, 멤버 행) — 보여줄 페이지만 dict로 바꾼다
     seen_roots: set[int] = set()
     # all_rows는 sort 기준으로 이미 정렬됨 — 처음 등장 순서가 곧 출력 순서.
     for r in all_rows:
@@ -265,25 +265,27 @@ def list_photos(
         seen_roots.add(root)
         member_ids = groups.get(root, [r.id])
         if len(member_ids) <= 1:
-            items_full.append(_row_to_photo(r))
+            clusters.append((root, [r]))
             continue
         members_rows = sorted(
             (rows_by_id[mid] for mid in member_ids if mid in rows_by_id),
             key=lambda mr: sort_pos[mr.id],
         )
         members_rows.sort(key=_final_or_zero, reverse=True)
-        members_serialized = [_row_to_photo(mr) for mr in members_rows]
-        items_full.append(
-            {
-                "type": "cluster",
-                "cluster_id": int(root),
-                "count": len(members_serialized),
-                "members": members_serialized,
-            }
-        )
+        clusters.append((root, members_rows))
 
-    total = len(items_full)
-    items_paged = items_full[offset : offset + limit]
+    total = len(clusters)
+    items_paged = [
+        _row_to_photo(members[0])
+        if len(members) == 1
+        else {
+            "type": "cluster",
+            "cluster_id": int(root),
+            "count": len(members),
+            "members": [_row_to_photo(mr) for mr in members],
+        }
+        for root, members in clusters[offset : offset + limit]
+    ]
     return {
         "items": items_paged,
         "total": total,
