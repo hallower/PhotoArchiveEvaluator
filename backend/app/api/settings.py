@@ -9,22 +9,16 @@ from __future__ import annotations
 
 import os
 import posixpath
-import threading
-from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ..config import settings as app_settings
-from ..storage.models import Photo, PhotoPath
-
+from ..storage import removal
+from ..storage.models import PhotoPath
 from ..auth.dependencies import require_auth
 from ..evaluator.rescore import request_rescore
-from ..nas.credentials import load_config, load_device_id, load_password
-from ..scanner.dsm import DSMScanner
-from ..scanner.local import LocalScanner
 from ..ai.remote import keys as api_keys
 from ..settings_store import (
     DEFAULT_ADVANCED_PROMPT,
@@ -193,83 +187,34 @@ def delete_scanned_folder(
 ) -> dict:
     """스캔된 폴더의 사진을 라이브러리에서 일괄 제거.
 
-    - photo_paths 행 중 nas_id가 일치하고 경로가 폴더의 직속 자손인 행을 모두 삭제.
+    - 목록에 표시된 그 폴더에 직접 들어 있는 사진만 지운다. 하위 폴더는 목록에 따로 나온다.
     - 결과적으로 모든 path를 잃은 photo는 함께 삭제(평가/임베딩/태그/포트폴리오 cascade).
     - **원본 파일(로컬·NAS)은 보존**한다 — 사용자 정책.
     """
-    folder = body.path.rstrip("/").rstrip("\\")
-    if not folder:
+    folder = body.path
+    if not folder.strip("/\\"):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "empty folder path")
 
-    seps: tuple[str, ...] = ("\\", "/") if body.nas_id == "local" else ("/",)
-    like_filters = [PhotoPath.path.like(folder + sep + "%") for sep in seps]
+    # LIKE는 경로의 _ %를 와일드카드로 해석하므로 substr로 접두어를 비교한다.
+    rows = session.execute(
+        select(PhotoPath.id, PhotoPath.path).where(
+            PhotoPath.nas_id == body.nas_id,
+            func.substr(PhotoPath.path, 1, len(folder)) == folder,
+        )
+    ).all()
+    path_ids = [pid for pid, path in rows if _parent_dir(body.nas_id, path) == folder]
 
-    target_photo_ids = [
-        pid
-        for (pid,) in session.execute(
-            select(PhotoPath.photo_id).where(
-                PhotoPath.nas_id == body.nas_id,
-                or_(*like_filters),
-            )
-        ).all()
-    ]
-
-    deleted_paths = (
-        session.execute(
-            delete(PhotoPath).where(
-                PhotoPath.nas_id == body.nas_id,
-                or_(*like_filters),
-            )
-        ).rowcount
-        or 0
-    )
-
-    orphan_ids: list[int] = []
-    if target_photo_ids:
-        orphan_ids = [
-            pid
-            for (pid,) in session.execute(
-                select(Photo.id)
-                .outerjoin(PhotoPath, PhotoPath.photo_id == Photo.id)
-                .where(Photo.id.in_(set(target_photo_ids)))
-                .group_by(Photo.id)
-                .having(func.count(PhotoPath.id) == 0)
-            ).all()
-        ]
-
-    if orphan_ids:
-        session.execute(Photo.__table__.delete().where(Photo.id.in_(orphan_ids)))
+    deleted_paths, orphan_ids = removal.delete_paths(session, path_ids)
+    removal.delete_photos(session, orphan_ids)
     session.commit()
-
-    # 썸네일 캐시 정리 (best-effort)
-    for pid in orphan_ids:
-        for size in (200, 400, 800):
-            cache = app_settings.thumb_dir / f"{pid}_{size}.jpg"
-            if cache.exists():
-                try:
-                    cache.unlink()
-                except OSError:
-                    pass
+    removal.remove_thumbs(orphan_ids)
 
     return {
-        "deleted_paths": int(deleted_paths),
+        "deleted_paths": deleted_paths,
         "deleted_photos": len(orphan_ids),
         "folder": folder,
         "nas_id": body.nas_id,
     }
-
-
-def _topmost(paths: set[str], sep_chars: tuple[str, ...]) -> list[str]:
-    """다른 path의 조상이 되는 path만 남김 (descendant 제거)."""
-    sorted_paths = sorted(paths)
-    out: list[str] = []
-    for p in sorted_paths:
-        is_descendant = any(
-            p.startswith(r + s) for r in out for s in sep_chars
-        )
-        if not is_descendant:
-            out.append(p)
-    return out
 
 
 @router.put("/api-keys", status_code=status.HTTP_204_NO_CONTENT)

@@ -27,6 +27,7 @@ from ..config import settings
 from ..evaluator.cluster import cluster_by_phash_cached, group_clusters
 from ..nas.dsm import redact_sid
 from ..nas.session import open_dsm_client
+from ..storage import removal
 from ..storage.db import get_session
 from ..storage.models import (
     AdvancedReview,
@@ -46,7 +47,7 @@ router = APIRouter(
     dependencies=[Depends(require_auth)],
 )
 
-THUMB_SIZES = {200, 400, 800}
+THUMB_SIZES = set(removal.THUMB_SIZES)
 DEFAULT_THUMB_SIZE = 400
 
 _SORT_OPTIONS = {
@@ -495,22 +496,10 @@ def bulk_delete(body: _BulkDeleteIn, session: Session = Depends(get_session)) ->
     if not body.ids:
         return {"deleted": 0}
 
-    deleted = session.execute(
-        Photo.__table__.delete().where(Photo.id.in_(body.ids))
-    ).rowcount or 0
+    deleted = removal.delete_photos(session, body.ids)
     session.commit()
-
-    # 썸네일 캐시도 정리 (best-effort)
-    for pid in body.ids:
-        for size in (200, 400, 800):
-            cache = settings.thumb_dir / f"{pid}_{size}.jpg"
-            if cache.exists():
-                try:
-                    cache.unlink()
-                except OSError:
-                    pass
-
-    return {"deleted": int(deleted)}
+    removal.remove_thumbs(body.ids)
+    return {"deleted": deleted}
 
 
 class _PathDeleteIn(BaseModel):
@@ -530,26 +519,22 @@ def delete_paths(
     if not body.path_ids:
         return {"deleted": 0}
 
-    rows = session.execute(
-        select(PhotoPath)
+    path_ids = session.execute(
+        select(PhotoPath.id)
         .where(PhotoPath.photo_id == photo_id, PhotoPath.id.in_(body.path_ids))
     ).scalars().all()
-
-    for pp in rows:
-        session.delete(pp)
-    session.commit()
-
-    remaining = session.execute(
-        select(func.count(PhotoPath.id)).where(PhotoPath.photo_id == photo_id)
-    ).scalar() or 0
-    if remaining == 0:
+    deleted, orphaned = removal.delete_paths(session, path_ids)
+    if orphaned:
         photo = session.get(Photo, photo_id)
         if photo:
             photo.state = "missing"
-            session.commit()
+    session.commit()
+    remaining = session.execute(
+        select(func.count(PhotoPath.id)).where(PhotoPath.photo_id == photo_id)
+    ).scalar_one()
 
     return {
-        "deleted": len(rows),
+        "deleted": deleted,
         "remaining_paths": int(remaining),
     }
 
