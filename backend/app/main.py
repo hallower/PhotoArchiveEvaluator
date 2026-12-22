@@ -21,6 +21,7 @@ from sqlalchemy import select
 from starlette.middleware.sessions import SessionMiddleware
 
 from .api.advanced import router as advanced_router
+from .api.backup import recover_interrupted as recover_backups
 from .api.backup import router as backup_router
 from .api.contests import router as contests_router
 from .api.eval import router as eval_router
@@ -95,6 +96,8 @@ async def lifespan(app: FastAPI):
     interrupted = recover_interrupted(SessionLocal)
     if interrupted:
         logger.info("marked %d interrupted scan_jobs", interrupted)
+    if n := recover_backups():
+        logger.info("marked %d interrupted backups", n)
     # 미학 정규화 공식이 변경되었을 수 있으므로 raw_score → ai_score 재계산 (idempotent).
     try:
         updated = recalibrate_aesthetic(SessionLocal)

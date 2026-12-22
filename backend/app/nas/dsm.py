@@ -487,6 +487,17 @@ class DSMClient:
             raise DSMError(-1)
         return resp.content
 
+    def delete_file(self, path: str) -> None:
+        """파일 하나를 지운다. 이미 없으면 성공으로 본다. 이 앱이 만든 백업 사본에만 쓴다."""
+        try:
+            self._call(
+                "SYNO.FileStation.Delete", 2, "delete",
+                path=json.dumps([path], ensure_ascii=False), recursive="false",
+            )
+        except DSMError as exc:
+            if exc.category == "auth" or self._path_exists(path):
+                raise
+
     def _path_exists(self, path: str) -> bool:
         """getinfo로 존재 확인. 판단할 수 없으면(다른 오류) True — 없다고 단정하지 않는다."""
         try:

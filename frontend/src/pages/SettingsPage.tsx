@@ -64,6 +64,16 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
     void loadFailed();
   }, []);
 
+  // 진행 중인 백업이 있으면 끝날 때까지 목록을 다시 받는다.
+  const backupRunning = backups.some((b) => b.state === "running");
+  useEffect(() => {
+    if (!backupRunning) return;
+    const t = setInterval(() => {
+      void api.backup.list().then(setBackups).catch(() => {});
+    }, 3000);
+    return () => clearInterval(t);
+  }, [backupRunning]);
+
   const retryAllFailed = async () => {
     setBusy(true);
     setError(null);
@@ -125,10 +135,8 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
     setInfo(null);
     try {
       await api.backup.trigger();
-      setInfo("백업이 백그라운드로 시작됨. 잠시 후 목록 새로고침.");
-      setTimeout(() => {
-        void api.backup.list().then(setBackups);
-      }, 3000);
+      setInfo("백업을 시작했습니다. 진행 상태는 아래 목록에 표시됩니다.");
+      setBackups(await api.backup.list());
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -162,6 +170,7 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
         external_allow_send: s.external_allow_send,
         external_strip_exif: s.external_strip_exif,
         external_default_model: s.external_default_model,
+        backup_auto_days: s.backup_auto_days,
       });
       setInfo(
         r.prompt_rescored
@@ -482,12 +491,31 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
 
         <Section title="DB 백업">
           <p style={{ color: "var(--text-dim)", fontSize: 12, margin: "0 0 8px 0" }}>
-            현재 SQLite DB를 NAS의 <code>/photo/.photoarchive/backups/</code> 폴더로 즉시 복사합니다.
-            NAS 미설정 시 로컬 <code>data/backups/</code>로 fallback. 사진 원본은 백업 대상이 아닙니다.
+            평가·점수·포트폴리오가 담긴 DB를 NAS 계정의 홈 폴더(
+            <code>/home/.photoarchive/backups</code>)에 복사합니다. NAS를 쓸 수 없으면 이 PC의{" "}
+            <code>data/backups</code>에 저장합니다. 위치마다 최근 5개만 남기고 오래된 사본은
+            지웁니다. 사진 원본은 백업 대상이 아닙니다.
           </p>
-          <button onClick={triggerBackup} disabled={busy} style={{ alignSelf: "flex-start" }}>
-            지금 백업
-          </button>
+          <div style={{ display: "flex", gap: 12, alignItems: "center", fontSize: 12 }}>
+            <button onClick={triggerBackup} disabled={busy || backupRunning}>
+              {backupRunning ? "백업 중..." : "지금 백업"}
+            </button>
+            <label>
+              자동 백업{" "}
+              <select
+                value={s.backup_auto_days}
+                onChange={(e) => update({ backup_auto_days: Number(e.target.value) })}
+              >
+                <option value={0}>끔</option>
+                <option value={1}>매일</option>
+                <option value={7}>매주</option>
+                <option value={30}>30일마다</option>
+                {![0, 1, 7, 30].includes(s.backup_auto_days) && (
+                  <option value={s.backup_auto_days}>{s.backup_auto_days}일마다</option>
+                )}
+              </select>
+            </label>
+          </div>
           {backups.length > 0 && (
             <div style={{ marginTop: 8, fontSize: 11, color: "var(--text-dim)" }}>
               {backups.slice(0, 5).map((b) => (
@@ -507,11 +535,12 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
                     {b.state}
                   </span>
                   <span style={{ width: 80 }}>
-                    {b.size_bytes ? `${Math.round(b.size_bytes / 1024)}KB` : "-"}
+                    {b.size_bytes ? `${(b.size_bytes / 1024 / 1024).toFixed(1)}MB` : "-"}
                   </span>
                   <span style={{ width: 60 }}>{b.photo_count ?? "-"}장</span>
                   <span style={{ flex: 1, wordBreak: "break-all" }}>
-                    {b.nas_path ?? b.error ?? ""}
+                    {b.nas_path ?? ""}{" "}
+                    {b.error && <span style={{ color: "var(--danger)" }}>{b.error}</span>}
                   </span>
                 </div>
               ))}

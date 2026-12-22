@@ -23,6 +23,7 @@ EXTERNAL_DEFAULT_MODEL = "external.default_model"
 LIBRARY_MIN_SCORE = "library.min_score"
 SCAN_LOCAL_PATHS = "scan.local.paths"  # JSON list[str]
 SCAN_DSM_PATHS = "scan.dsm.paths"  # JSON list[str]
+BACKUP_AUTO_DAYS = "backup.auto_days"  # 자동 백업 간격(일). 0이면 끔
 LAST_FULL_RESCAN = "scan.last_full_rescan_at"  # ISO 시각 — 전체 재스캔을 끝까지 마친 때
 
 DEFAULT_EVAL_PROMPT = (
@@ -110,6 +111,13 @@ def get_max_workers(session: Session) -> int:
 def set_max_workers(session: Session, n: int) -> None:
     n = max(1, min(MAX_ALLOWED_WORKERS, int(n)))
     set_value(session, EVAL_MAX_WORKERS, str(n))
+
+
+def get_backup_auto_days(session: Session) -> int:
+    try:
+        return max(0, int(get(session, BACKUP_AUTO_DAYS) or 0))
+    except ValueError:
+        return 0
 
 
 def get_external_allow_send(session: Session) -> bool:

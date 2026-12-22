@@ -3,6 +3,7 @@
 별도 의존성(APScheduler 등) 없이 daemon 스레드로 N분마다 깨어나:
   1. state=failed인 스캔을 재시도 (in-memory cooldown으로 무한 루프 방지)
   2. 하루에 한 번, 저장된 폴더 전체를 자동 재스캔 — 새 파일 발견 목적
+  3. 설정에서 켰으면 정해진 간격으로 DB 백업
 
 재스캔은 마지막 전체 재스캔으로부터 PAE_AUTO_RESCAN_HOURS(기본 24h)가 지났을 때만 실행한다.
 스캐너는 이미 알려진 파일을 skip하므로 재스캔이 다시 다운로드하지 않는다(디렉터리 walk 비용만).
@@ -71,6 +72,12 @@ def _loop(interval: int) -> None:
             maybe_auto_rescan(SessionLocal)
         except Exception:  # noqa: BLE001
             log.exception("auto-rescan error")
+        try:
+            from .api.backup import maybe_auto_backup
+
+            maybe_auto_backup()
+        except Exception:  # noqa: BLE001
+            log.exception("auto-backup error")
         if _stop.wait(interval):
             return
 

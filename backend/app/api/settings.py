@@ -21,6 +21,7 @@ from ..auth.dependencies import require_auth
 from ..evaluator.rescore import request_rescore
 from ..ai.remote import keys as api_keys
 from ..settings_store import (
+    BACKUP_AUTO_DAYS,
     DEFAULT_ADVANCED_PROMPT,
     DEFAULT_EVAL_PROMPT,
     DEFAULT_EXTERNAL_MODEL,
@@ -30,6 +31,7 @@ from ..settings_store import (
     MAX_ALLOWED_WORKERS,
     SCAN_DSM_PATHS,
     SCAN_LOCAL_PATHS,
+    get_backup_auto_days,
     get_eval_prompt,
     get_external_allow_send,
     get_external_default_model,
@@ -63,6 +65,7 @@ class _SettingsUpdate(BaseModel):
     external_allow_send: bool | None = None
     external_strip_exif: bool | None = None
     external_default_model: str | None = None
+    backup_auto_days: int | None = Field(default=None, ge=0, le=365)
 
 
 class _ApiKeyIn(BaseModel):
@@ -88,6 +91,7 @@ def get_settings(session: Session = Depends(get_session)) -> dict:
         "default_external_model": DEFAULT_EXTERNAL_MODEL,
         "default_advanced_prompt": DEFAULT_ADVANCED_PROMPT,
         "configured_api_providers": api_keys.configured_providers(),
+        "backup_auto_days": get_backup_auto_days(session),
     }
 
 
@@ -123,6 +127,9 @@ def put_settings(
 
     if body.external_default_model is not None:
         set_external_default_model(session, body.external_default_model)
+
+    if body.backup_auto_days is not None:
+        set_value(session, BACKUP_AUTO_DAYS, str(body.backup_auto_days))
 
     # prompt가 바뀌었으면 백그라운드 재평가 큐
     if prompt_changed:

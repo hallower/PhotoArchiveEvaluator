@@ -52,6 +52,7 @@ export interface AppSettings {
   default_external_model: string;
   default_advanced_prompt: string;
   configured_api_providers: string[];
+  backup_auto_days: number; // 0이면 자동 백업 끔
 }
 
 export interface AdvancedReview {
@@ -485,6 +486,7 @@ export const api = {
       external_allow_send: boolean;
       external_strip_exif: boolean;
       external_default_model: string;
+      backup_auto_days: number;
     }>) =>
       request<{ ok: boolean; prompt_rescored: boolean }>(
         "PUT",
