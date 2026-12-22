@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from ..nas.credentials import DSMConfig
 from ..nas.dsm import DSMClient
+from ..nas.identity import adopt_moved_paths
 from ..nas.session import get_shared_client
 from ._runner import record_failed_scan, run_scan
 from .walker import FileEntry
@@ -117,6 +118,7 @@ class DSMScanner:
             with host_lock:
                 try:
                     client = get_shared_client()
+                    adopt_moved_paths(self._session_factory, client, self.nas_id)
                 except Exception as exc:
                     record_failed_scan(self._session_factory, self.nas_id, root, exc)
                     raise

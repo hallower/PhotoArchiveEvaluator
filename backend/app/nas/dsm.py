@@ -487,6 +487,27 @@ class DSMClient:
             raise DSMError(-1)
         return resp.content
 
+    def stat_files(self, paths: list[str]) -> dict[str, tuple[int, int]]:
+        """있는 파일만 {경로: (크기, 수정 시각 unix)}로."""
+        out: dict[str, tuple[int, int]] = {}
+        for i in range(0, len(paths), 4):  # 한글 경로는 URL이 길어져 조금씩 나눠 묻는다
+            try:
+                data = self._call(
+                    "SYNO.FileStation.List", 2, "getinfo",
+                    path=json.dumps(paths[i : i + 4], ensure_ascii=False),
+                    additional='["size","time"]',
+                )
+            except DSMError as exc:
+                if exc.code != _FS_NO_SUCH_FILE or exc.category == "auth":
+                    raise
+                continue
+            for f in data.get("files") or []:
+                add = f.get("additional") or {}
+                mtime = (add.get("time") or {}).get("mtime")
+                if f.get("path") and add.get("size") is not None and mtime is not None:
+                    out[f["path"]] = (int(add["size"]), int(mtime))
+        return out
+
     def delete_file(self, path: str) -> None:
         """파일 하나를 지운다. 이미 없으면 성공으로 본다. 이 앱이 만든 백업 사본에만 쓴다."""
         try:

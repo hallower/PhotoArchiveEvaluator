@@ -32,6 +32,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..nas.dsm import DSMClient, DSMError, redact_sid
+from ..nas.identity import adopt_moved_paths
 from ..nas.session import get_shared_client
 from ..storage.models import Photo, PhotoPath, ScanJob
 from ._runner import reactivate, run_scan
@@ -312,6 +313,7 @@ def _run_relocate(
         # 다른 DSM 스캔과 같은 host 락 — 동시에 NAS를 두드리지 않게.
         with _get_host_lock(_host_label(scanner._config.base_url)):
             client = get_shared_client()
+            adopt_moved_paths(session_factory, client, scanner.nas_id)
             walker = DSMWalker(client, nas_id=scanner.nas_id)
             res = relocate(session_factory, client, walker, root)
         with session_factory() as s:
