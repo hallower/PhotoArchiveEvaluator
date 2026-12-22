@@ -22,8 +22,30 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
     dsm: { nas_id: string; path: string; photo_count: number }[];
   }>({ local: [], dsm: [] });
 
-  const reloadScannedPaths = () =>
-    api.settings.scannedPaths().then(setScannedPaths).catch(() => {});
+  const [excluded, setExcluded] = useState<{ nas_id: string; path: string; count: number }[]>([]);
+
+  const reloadScannedPaths = () => {
+    void api.settings.scannedPaths().then(setScannedPaths).catch(() => {});
+    void api.settings.excluded().then((r) => setExcluded(r.folders)).catch(() => {});
+  };
+
+  const restoreExcluded = async (nasId: string, path: string) => {
+    setBusy(true);
+    setError(null);
+    setInfo(null);
+    try {
+      const r = await api.settings.restoreExcluded(nasId, path);
+      setInfo(
+        `제외 해제 ${r.restored}개` +
+          (r.scan_started ? " — 이 폴더를 다시 스캔합니다" : " — 스캔을 시작하지 못했습니다"),
+      );
+      reloadScannedPaths();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const loadFailed = () =>
     api.scan
@@ -38,7 +60,7 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
       .catch((e) => setLoadError(e instanceof Error ? e.message : String(e)));
     void api.backup.list().then(setBackups).catch(() => {});
     void api.advanced.models().then((r) => setModels(r.models)).catch(() => {});
-    void reloadScannedPaths();
+    reloadScannedPaths();
     void loadFailed();
   }, []);
 
@@ -274,6 +296,34 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
           </p>
           <ScannedList items={scannedPaths.dsm} onDeleted={reloadScannedPaths} />
         </Section>
+
+        {excluded.length > 0 && (
+          <Section title={`제외된 사진 (${excluded.reduce((n, f) => n + f.count, 0)})`}>
+            <p style={{ color: "var(--text-dim)", fontSize: 12, margin: "0 0 8px 0" }}>
+              라이브러리에서 지운 사진입니다. 원본은 그대로 있고 재스캔에서 건너뜁니다. 되돌리면
+              폴더를 다시 스캔해 새로 평가합니다 (이전 점수·포트폴리오는 복구되지 않음).
+            </p>
+            <div style={{ maxHeight: 200, overflowY: "auto", fontSize: 12 }}>
+              {excluded.map((f) => (
+                <div
+                  key={`${f.nas_id}|${f.path}`}
+                  style={{ display: "flex", gap: 8, padding: "4px 10px", alignItems: "center" }}
+                >
+                  <span style={{ flex: 1, wordBreak: "break-all" }}>{f.path}</span>
+                  <span style={{ color: "var(--text-dim)" }}>{f.count}장</span>
+                  <button
+                    className="ghost"
+                    style={{ padding: "2px 8px", fontSize: 10 }}
+                    disabled={busy}
+                    onClick={() => restoreExcluded(f.nas_id, f.path)}
+                  >
+                    되돌리기
+                  </button>
+                </div>
+              ))}
+            </div>
+          </Section>
+        )}
 
         <Section title={`실패한 스캔 (${failedJobs.length})`}>
           <p style={{ color: "var(--text-dim)", fontSize: 12, margin: "0 0 8px 0" }}>
@@ -586,7 +636,7 @@ function ScannedList({
         `"${path}" 폴더에 직접 들어 있는 사진 ${photoCount}장을 라이브러리에서 제거합니다. ` +
           "하위 폴더의 사진은 그대로 둡니다.\n\n" +
           "DB 레코드(평가/임베딩/썸네일/태그/포트폴리오 항목)만 삭제 — 원본 파일은 보존됩니다.\n" +
-          "다음 스캔에서 이 폴더가 다시 등록될 수 있습니다.",
+          "다시 스캔해도 등록되지 않습니다. 되돌리려면 아래 '제외된 사진'을 이용하세요.",
       )
     )
       return;

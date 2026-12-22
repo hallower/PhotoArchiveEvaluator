@@ -499,6 +499,17 @@ export const api = {
         "POST",
         "/api/settings/scan-saved",
       ),
+    excluded: () =>
+      request<{ folders: { nas_id: string; path: string; count: number }[] }>(
+        "GET",
+        "/api/settings/excluded",
+      ),
+    restoreExcluded: (nas_id: string, path: string) =>
+      request<{ restored: number; scan_started: boolean }>(
+        "POST",
+        "/api/settings/excluded/restore",
+        { nas_id, path },
+      ),
     deleteScannedFolder: (nas_id: string, path: string) =>
       request<{
         deleted_paths: number;

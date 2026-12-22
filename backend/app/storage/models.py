@@ -77,6 +77,22 @@ class PhotoPath(Base):
     photo: Mapped[Photo] = relationship(back_populates="paths")
 
 
+class ExcludedFile(Base):
+    """사용자가 라이브러리에서 지운 파일. 재스캔이 다시 등록하지 않는다 (storage/removal.py)."""
+
+    __tablename__ = "excluded_files"
+    __table_args__ = (UniqueConstraint("nas_id", "path", name="uq_excluded_nas_path"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    nas_id: Mapped[str]
+    path: Mapped[str] = mapped_column(Text)
+    size_bytes: Mapped[int] = mapped_column(BigInteger)
+    mtime: Mapped[datetime]
+    # 사진 자체를 지웠을 때만 채운다 — 파일이 옮겨져도 알아볼 수 있게.
+    sha256: Mapped[str | None] = mapped_column(index=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(default=_utc_now)
+
+
 class Evaluation(Base):
     """기본 평가 결과(점수 무관 모두 저장. 이력 보존)."""
 

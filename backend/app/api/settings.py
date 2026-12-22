@@ -12,11 +12,11 @@ import posixpath
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from ..storage import removal
-from ..storage.models import PhotoPath
+from ..storage.models import ExcludedFile, PhotoPath
 from ..auth.dependencies import require_auth
 from ..evaluator.rescore import request_rescore
 from ..ai.remote import keys as api_keys
@@ -192,18 +192,7 @@ def delete_scanned_folder(
     - **원본 파일(로컬·NAS)은 보존**한다 — 사용자 정책.
     """
     folder = body.path
-    if not folder.strip("/\\"):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "empty folder path")
-
-    # LIKE는 경로의 _ %를 와일드카드로 해석하므로 substr로 접두어를 비교한다.
-    rows = session.execute(
-        select(PhotoPath.id, PhotoPath.path).where(
-            PhotoPath.nas_id == body.nas_id,
-            func.substr(PhotoPath.path, 1, len(folder)) == folder,
-        )
-    ).all()
-    path_ids = [pid for pid, path in rows if _parent_dir(body.nas_id, path) == folder]
-
+    path_ids = _rows_directly_in(session, PhotoPath, body.nas_id, folder)
     deleted_paths, orphan_ids = removal.delete_paths(session, path_ids)
     removal.delete_photos(session, orphan_ids)
     session.commit()
@@ -215,6 +204,52 @@ def delete_scanned_folder(
         "folder": folder,
         "nas_id": body.nas_id,
     }
+
+
+def _rows_directly_in(session: Session, model, nas_id: str, folder: str) -> list[int]:
+    """folder에 직접 들어 있는 파일의 행 id (하위 폴더 제외)."""
+    if not folder.strip("/\\"):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "empty folder path")
+
+    # LIKE는 경로의 _ %를 와일드카드로 해석하므로 substr로 접두어를 비교한다.
+    rows = session.execute(
+        select(model.id, model.path).where(
+            model.nas_id == nas_id,
+            func.substr(model.path, 1, len(folder)) == folder,
+        )
+    ).all()
+    return [rid for rid, path in rows if _parent_dir(nas_id, path) == folder]
+
+
+@router.get("/excluded")
+def get_excluded(session: Session = Depends(get_session)) -> dict:
+    """라이브러리에서 지워 재스캔에서 제외된 파일을 폴더별로."""
+    counts: dict[tuple[str, str], int] = {}
+    for nas_id, path in session.execute(select(ExcludedFile.nas_id, ExcludedFile.path)):
+        key = (nas_id, _parent_dir(nas_id, path))
+        counts[key] = counts.get(key, 0) + 1
+    return {
+        "folders": [
+            {"nas_id": nas_id, "path": path, "count": n}
+            for (nas_id, path), n in sorted(counts.items(), key=lambda kv: kv[0][1])
+        ]
+    }
+
+
+@router.post("/excluded/restore")
+def restore_excluded(
+    body: _DeleteScannedFolderIn, session: Session = Depends(get_session)
+) -> dict:
+    """폴더의 제외를 풀고 바로 스캔해 다시 등록한다."""
+    from ..scanner.dispatch import start_scan
+
+    ids = _rows_directly_in(session, ExcludedFile, body.nas_id, body.path)
+    for chunk in removal.chunked(ids):
+        session.execute(delete(ExcludedFile).where(ExcludedFile.id.in_(chunk)))
+    session.commit()
+    kind = "local" if body.nas_id == "local" else "dsm"
+    started = bool(ids) and start_scan(SessionLocal, {"kind": kind, "path": body.path})
+    return {"restored": len(ids), "scan_started": started}
 
 
 @router.put("/api-keys", status_code=status.HTTP_204_NO_CONTENT)

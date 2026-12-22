@@ -492,7 +492,7 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
       !window.confirm(
         `${selected.size}개 사진을 라이브러리에서 삭제합니다.\n\n` +
           "DB 레코드 + 썸네일 캐시만 삭제됩니다 (원본 파일은 보존).\n" +
-          "이 사진들이 다음 스캔에서 다시 등록될 수 있습니다.",
+          "다시 스캔해도 등록되지 않습니다. 되돌리려면 설정의 '제외된 사진'을 이용하세요.",
       )
     )
       return;

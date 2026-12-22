@@ -15,7 +15,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from ..nas.dsm import DSMError, redact_sid
-from ..storage.models import EvalJob, Evaluation, Photo, PhotoPath, ScanJob
+from ..storage.models import EvalJob, Evaluation, ExcludedFile, Photo, PhotoPath, ScanJob
 from .exif import parse_bytes, parse_phash_bytes
 from .walker import FileEntry, Walker
 
@@ -84,7 +84,7 @@ def run_scan(
                     job.new_photos += 1
                 elif outcome == "changed":
                     job.changed += 1
-                elif outcome == "skipped":
+                elif outcome in ("skipped", "excluded"):
                     job.skipped += 1
                 elif outcome == "failed":
                     unread.add(entry.path)
@@ -223,6 +223,21 @@ def _process_file(session: Session, walker: Walker, entry: FileEntry) -> str:
                 pp.photo.state = "active"
         return "skipped"
 
+    excluded = None
+    if pp is None:
+        # 사용자가 라이브러리에서 지운 파일 — 내려받지 않고 건너뛴다. 그 뒤 편집됐으면 새 파일로 본다.
+        excluded = session.execute(
+            select(ExcludedFile).where(
+                ExcludedFile.nas_id == walker.nas_id, ExcludedFile.path == entry.path
+            )
+        ).scalar_one_or_none()
+        if (
+            excluded is not None
+            and excluded.size_bytes == entry.size_bytes
+            and excluded.mtime.replace(tzinfo=timezone.utc) == entry.mtime
+        ):
+            return "excluded"
+
     try:
         content = walker.read(entry.path)
     except Exception as exc:  # noqa: BLE001
@@ -235,6 +250,18 @@ def _process_file(session: Session, walker: Walker, entry: FileEntry) -> str:
     ).scalar_one_or_none()
 
     is_new_photo = photo is None
+    if is_new_photo and pp is None and _is_excluded_content(session, sha):
+        # 지운 사진이 옮겨졌거나 수정 시각만 바뀌었다. 새 위치도 적어 두어 다시 내려받지 않게.
+        if excluded is None:
+            excluded = ExcludedFile(nas_id=walker.nas_id, path=entry.path)
+            session.add(excluded)
+        excluded.size_bytes = entry.size_bytes
+        excluded.mtime = entry.mtime
+        excluded.sha256 = sha
+        return "excluded"
+    if excluded is not None:
+        session.delete(excluded)
+
     if is_new_photo:
         meta = parse_bytes(content)
         phash = parse_phash_bytes(content)
@@ -299,6 +326,15 @@ def _process_file(session: Session, walker: Walker, entry: FileEntry) -> str:
     if not _has_eval_or_pending(session, photo.id):
         _enqueue_basic(session, photo.id, priority=5)
     return "changed"
+
+
+def _is_excluded_content(session: Session, sha: str) -> bool:
+    return (
+        session.execute(
+            select(ExcludedFile.id).where(ExcludedFile.sha256 == sha).limit(1)
+        ).scalar_one_or_none()
+        is not None
+    )
 
 
 def _enqueue_basic(session: Session, photo_id: int, priority: int) -> None:
