@@ -9,6 +9,7 @@ OTP가 채팅 등 외부 채널에 노출되지 않도록 본 스크립트에서
 흐름:
   1) 비밀번호: 키체인에서 읽음. 없으면 prompt하여 저장.
   2) device_id: 키체인에 있으면 OTP 없이 로그인 시도.
+     (2단계 인증을 쓰지 않는 계정이면 OTP 없이 로그인)
   3) device_id 미존재 또는 만료: OTP prompt → 로그인 + enable_device_token=True →
      응답의 did를 키체인에 저장.
 """
@@ -23,11 +24,14 @@ import keyring
 from app.nas.credentials import (
     DEVICE_NAME,
     KEYRING_SERVICE,
+    DSMConfig,
     clear_device_id,
     load_device_id,
+    save_config,
     save_device_id,
 )
 from app.nas.dsm import DSMClient, DSMError
+from app.storage.db import SessionLocal
 
 
 @click.command()
@@ -49,6 +53,7 @@ def main(url: str, user: str) -> None:
             with DSMClient(url) as c:
                 c.login(user, pw, device_id=did, device_name=DEVICE_NAME)
                 click.echo("    OK — OTP 없이 로그인 성공")
+                _save(url, user, pw, use_otp=True)
                 _show_shares(c)
             return
         except DSMError as exc:
@@ -58,6 +63,19 @@ def main(url: str, user: str) -> None:
                 sys.exit(1)
             click.echo(f"    실패 ({exc}) — device_id 만료 또는 무효, 재발급 필요")
             clear_device_id(user)
+
+    else:
+        try:
+            with DSMClient(url) as c:
+                c.login(user, pw)
+                click.echo("[1] 로그인 성공 (2단계 인증 없음)")
+                _save(url, user, pw, use_otp=False)
+                _show_shares(c)
+            return
+        except DSMError as exc:
+            if exc.code not in (403, 404, 406):  # OTP가 필요한 경우만 계속한다
+                click.echo(f"    로그인 실패: {exc}", err=True)
+                sys.exit(1)
 
     # 3) OTP 경로
     click.echo("[2] OTP 인증 + device_id 발급")
@@ -72,6 +90,7 @@ def main(url: str, user: str) -> None:
                 device_name=DEVICE_NAME,
             )
             click.echo(f"    로그인 OK (sid=...{c._sid[-6:]})")
+            _save(url, user, pw, use_otp=True)
             if c.device_id:
                 save_device_id(user, c.device_id)
                 click.echo(f"    device_id 저장 완료 — 다음부터 OTP 불필요 (did=...{c.device_id[-6:]})")
@@ -81,6 +100,13 @@ def main(url: str, user: str) -> None:
     except DSMError as exc:
         click.echo(f"    로그인 실패: {exc}", err=True)
         sys.exit(1)
+
+
+def _save(url: str, user: str, pw: str, *, use_otp: bool) -> None:
+    """서버가 쓸 NAS 주소·계정을 DB에 저장 (서버가 켜져 있었다면 다시 시작해야 반영된다)."""
+    with SessionLocal() as s:
+        save_config(s, DSMConfig(base_url=url, username=user, use_otp=use_otp), pw)
+    click.echo("    NAS 주소·계정 저장 완료")
 
 
 def _show_shares(c: DSMClient) -> None:
