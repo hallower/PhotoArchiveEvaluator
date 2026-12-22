@@ -14,8 +14,8 @@ GET  /api/advanced/cost-preview?model=...        — 비용 추정 (이미지 �
 
 from __future__ import annotations
 
-import base64
 import logging
+import re
 from io import BytesIO
 from pathlib import Path
 
@@ -27,9 +27,11 @@ from sqlalchemy.orm import Session
 
 from ..ai.exif_strip import strip_exif_jpeg
 from ..ai.remote import keys as api_keys
-from ..ai.remote.registry import MODELS, TEXT_DEFAULTS, get_provider, make_adapter
-from ..ai.remote.text import call_text_llm
+from ..ai.base import ReviewResult
+from ..ai.remote.registry import MODELS, TEXT_DEFAULTS, get_price, get_provider, make_adapter
+from ..ai.remote.text import TextResult, call_text_llm
 from ..auth.dependencies import require_auth
+from ..nas.dsm import redact_sid
 from ..nas.session import open_dsm_client
 from ..settings_store import (
     DEFAULT_ADVANCED_PROMPT,
@@ -78,7 +80,7 @@ def _read_image(session: Session, pp: PhotoPath) -> bytes:
 def _load_source(session: Session, photo_id: int) -> bytes:
     """사진 원본. 경로가 여러 개면 최근에 본 경로부터, 없는 경로는 건너뛴다.
 
-    404(사진·경로 없음) / 410(모든 경로의 원본이 사라짐)을 HTTPException으로 낸다.
+    404(사진·경로 없음) / 410(모든 경로의 원본이 사라짐) / 502(NAS 오류)를 HTTPException으로 낸다.
     """
     if session.get(Photo, photo_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "photo not found")
@@ -89,11 +91,19 @@ def _load_source(session: Session, photo_id: int) -> bytes:
     ).scalars().all()
     if not paths:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "photo path not found")
+    failure: Exception | None = None
     for pp in paths:
         try:
             return _read_image(session, pp)
         except FileNotFoundError:
             continue
+        except Exception as exc:  # noqa: BLE001 — NAS 로그인·연결 오류 등. 다른 경로를 마저 본다
+            log.warning("source read failed (photo %d): %s", photo_id, redact_sid(str(exc)))
+            failure = exc
+    if failure is not None:
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, f"원본을 읽지 못했습니다: {redact_sid(str(failure))}"
+        )
     raise HTTPException(status.HTTP_410_GONE, "source missing")
 
 
@@ -107,7 +117,19 @@ def _api_size(width: int, height: int) -> tuple[int, int]:
 
 
 def _prepare_for_api(content: bytes, strip_exif: bool) -> bytes:
-    """외부 API 전송용 JPEG: 방향 보정, 긴 변 API_MAX_EDGE로 축소, 필요하면 메타데이터 제거."""
+    """외부 API 전송용 JPEG: 방향 보정, 긴 변 API_MAX_EDGE로 축소, 필요하면 메타데이터 제거.
+
+    열 수 없는 이미지는 422.
+    """
+    try:
+        return _encode_for_api(content, strip_exif)
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, f"이미지를 열 수 없습니다: {exc}"
+        ) from exc
+
+
+def _encode_for_api(content: bytes, strip_exif: bool) -> bytes:
     if strip_exif:
         content = strip_exif_jpeg(content)
     with Image.open(BytesIO(content)) as img:
@@ -122,6 +144,67 @@ def _prepare_for_api(content: bytes, strip_exif: bool) -> bytes:
             kwargs["exif"] = exif.tobytes()
         img.save(out, format="JPEG", **kwargs)
         return out.getvalue()
+
+
+_TRUNCATED_NOTE = "\n\n[응답이 길이 제한에 걸려 여기서 잘렸습니다]"
+
+
+def _save_review(
+    session: Session,
+    photo_id: int,
+    r: ReviewResult,
+    prompt: str,
+    *,
+    model_id: str | None = None,
+    user_note: str | None = None,
+) -> AdvancedReview:
+    """비용과 리뷰를 저장한다. 본문이 비었으면 비용만 남기고 ValueError."""
+    model_id = model_id or r.model_id
+    if r.cost_usd is not None:
+        session.add(
+            ApiCost(
+                model_id=model_id,
+                photo_id=photo_id,
+                cost_usd=r.cost_usd,
+                tokens_in=r.tokens_in,
+                tokens_out=r.tokens_out,
+            )
+        )
+        session.commit()
+    if not r.response.strip():
+        raise ValueError("모델이 빈 응답을 보냈습니다 (비용은 기록됨)")
+    review = AdvancedReview(
+        photo_id=photo_id,
+        model_id=model_id,
+        prompt=prompt,
+        response=r.response + (_TRUNCATED_NOTE if r.truncated else ""),
+        cost_usd=r.cost_usd,
+        tokens_in=r.tokens_in,
+        tokens_out=r.tokens_out,
+        user_note=user_note,
+    )
+    session.add(review)
+    session.commit()
+    session.refresh(review)
+    return review
+
+
+def record_text_cost(session: Session, model_id: str, model: str, r: TextResult) -> float:
+    """텍스트 호출(번역, 공모전 주제 추출)의 비용을 기록하고 금액(USD)을 돌려준다."""
+    in_p, out_p = get_price(model)
+    cost = ((r.tokens_in or 0) * in_p + (r.tokens_out or 0) * out_p) / 1_000_000
+    if cost > 0:
+        session.add(
+            ApiCost(
+                model_id=model_id,
+                photo_id=None,
+                cost_usd=cost,
+                tokens_in=r.tokens_in,
+                tokens_out=r.tokens_out,
+            )
+        )
+        session.commit()
+    return cost
 
 
 @router.post("/api/photos/{photo_id}/advanced-review")
@@ -154,34 +237,10 @@ def advanced_review(
 
     try:
         client = make_adapter(model, api_key)
-        result = client.review(content, prompt)
+        rev = _save_review(session, photo_id, client.review(content, prompt), prompt)
     except Exception as exc:  # noqa: BLE001
         log.exception("advanced review failed (%s)", model)
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"API call failed: {exc}") from exc
-
-    # 저장
-    rev = AdvancedReview(
-        photo_id=photo_id,
-        model_id=result.model_id,
-        prompt=prompt,
-        response=result.response,
-        cost_usd=result.cost_usd,
-        tokens_in=result.tokens_in,
-        tokens_out=result.tokens_out,
-    )
-    session.add(rev)
-    if result.cost_usd is not None:
-        session.add(
-            ApiCost(
-                model_id=result.model_id,
-                photo_id=photo_id,
-                cost_usd=result.cost_usd,
-                tokens_in=result.tokens_in,
-                tokens_out=result.tokens_out,
-            )
-        )
-    session.commit()
-    session.refresh(rev)
 
     return {
         "id": rev.id,
@@ -248,9 +307,6 @@ def cost_preview(
 
     # 실제로 보내는 크기(축소 후) 기준
     width, height = _api_size(photo.width or 1024, photo.height or 768)
-    # registry로 provider별 어댑터를 받아 estimate_cost만 사용 (네트워크 호출 없음).
-    # API key 없이도 estimate_cost가 동작해야 하므로 어댑터를 직접 구성하는 대신
-    # provider별 정적 추정 사용.
     cost = _estimate_cost_no_call(chosen_model, width, height)
     return {
         "model": chosen_model,
@@ -260,10 +316,8 @@ def cost_preview(
     }
 
 
-def _estimate_cost_no_call(model: str, width: int, height: int, max_out: int = 1024) -> float:
-    """API 키 없이 가격만 사용한 정적 추정. 어댑터별 estimate_cost 로직을 모방."""
-    from ..ai.remote.registry import get_price
-
+def _estimate_cost_no_call(model: str, width: int, height: int, typical_out: int = 1024) -> float:
+    """가격표와 이미지 크기만으로 추정. 출력은 보통 나오는 길이로 가정한다 (상한이 아님)."""
     in_p, out_p = get_price(model)
     if model.startswith("claude"):
         image_tokens = max(1, (width * height) // 750)
@@ -276,7 +330,7 @@ def _estimate_cost_no_call(model: str, width: int, height: int, max_out: int = 1
     else:
         image_tokens = max(1, (width * height) // 750)
     in_tokens = image_tokens + 100
-    return (in_tokens * in_p + max_out * out_p) / 1_000_000
+    return (in_tokens * in_p + typical_out * out_p) / 1_000_000
 
 
 # ─── 다큐멘터리 패널 평가 ────────────────────────────────────────────────
@@ -353,17 +407,18 @@ class _PanelIn(BaseModel):
 
 
 def _extract_score(text: str) -> float | None:
-    """응답 어딘가의 'SCORE: NN' / 'SCORE: NN/100' 형식에서 0-100 점수 추출. 실패 시 None."""
-    import re
+    """'SCORE: NN/100' 형식의 0–100 점수. **SCORE:** 72 같은 강조 표시도 읽는다. 없으면 None.
 
-    m = re.search(r"SCORE\s*:?\s*(\d{1,3})(?:\s*/\s*100)?", text, re.IGNORECASE)
-    if not m:
+    결론은 마지막 줄에 오므로 여러 번 나오면 마지막 것을 쓴다.
+    """
+    num = r"(\d{1,3}(?:\.\d+)?)"
+    found = re.findall(rf"SCORE[\s*_:：]*{num}[\s*_]*/\s*100", text, re.IGNORECASE) or re.findall(
+        rf"SCORE[\s*_]*[:：][\s*_]*{num}", text, re.IGNORECASE
+    )
+    if not found:
         return None
-    try:
-        v = float(m.group(1))
-    except ValueError:
-        return None
-    return max(0.0, min(100.0, v))
+    v = float(found[-1])
+    return v if v <= 100 else None
 
 
 @router.get("/api/advanced/panel-personas")
@@ -420,36 +475,21 @@ def documentary_panel(
         try:
             client = make_adapter(model, api_key)
             r = client.review(content, prompt)
+            # 어느 페르소나의 평가인지 보이도록 model_id에 접미사를 붙인다.
+            review = _save_review(
+                session,
+                photo_id,
+                r,
+                prompt,
+                model_id=f"{r.model_id}#panel:{persona_id}",
+                user_note=body.note,
+            )
         except Exception as exc:  # noqa: BLE001
             log.exception("panel review failed (%s, %s)", persona_id, model)
-            results.append({"persona_id": persona_id, "error": str(exc)})
-            continue
-
-        # 페르소나 식별이 보이도록 model_id에 접미사 + raw_response에 메타 기록.
-        review_model_id = f"{r.model_id}#panel:{persona_id}"
-        review = AdvancedReview(
-            photo_id=photo_id,
-            model_id=review_model_id,
-            prompt=prompt,
-            response=r.response,
-            cost_usd=r.cost_usd,
-            tokens_in=r.tokens_in,
-            tokens_out=r.tokens_out,
-            user_note=body.note,
-        )
-        session.add(review)
-        if r.cost_usd is not None:
-            session.add(
-                ApiCost(
-                    model_id=review_model_id,
-                    photo_id=photo_id,
-                    cost_usd=r.cost_usd,
-                    tokens_in=r.tokens_in,
-                    tokens_out=r.tokens_out,
-                )
+            results.append(
+                {"persona_id": persona_id, "persona_name": persona["name"], "error": str(exc)}
             )
-        session.commit()
-        session.refresh(review)
+            continue
         score = _extract_score(r.response)
         results.append(
             {
@@ -543,36 +583,22 @@ def translate_text(body: _TranslateIn, session: Session = Depends(get_session)) 
     )
 
     try:
-        translated, t_in, t_out = call_text_llm(
-            provider, text_model, api_key, prompt, max_tokens=2048
-        )
+        result = call_text_llm(provider, text_model, api_key, prompt)
     except Exception as exc:  # noqa: BLE001
         log.exception("translate failed")
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY, f"translate failed: {exc}"
         ) from exc
 
-    # 비용 기록 (선택)
-    from ..ai.remote.registry import get_price
-
-    in_p, out_p = get_price(text_model)
-    cost = ((t_in or 0) * in_p + (t_out or 0) * out_p) / 1_000_000
-    if cost > 0:
-        session.add(
-            ApiCost(
-                model_id=f"{provider}:{text_model}",
-                photo_id=None,
-                cost_usd=cost,
-                tokens_in=t_in,
-                tokens_out=t_out,
-            )
-        )
-        session.commit()
+    cost = record_text_cost(session, f"{provider}:{text_model}", text_model, result)
+    translated = result.text.strip()
+    if not translated:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "translate failed: empty response")
 
     return {
-        "translated": translated.strip(),
+        "translated": translated + (_TRUNCATED_NOTE if result.truncated else ""),
         "model": f"{provider}:{text_model}",
-        "tokens_in": t_in,
-        "tokens_out": t_out,
+        "tokens_in": result.tokens_in,
+        "tokens_out": result.tokens_out,
         "cost_usd": cost,
     }

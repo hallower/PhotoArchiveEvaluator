@@ -10,6 +10,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+# 한 번의 응답에 허용하는 최대 출력 토큰. 한도일 뿐이라 실제 비용은 쓴 만큼만 나온다.
+# Gemini 2.5는 사고 토큰도 이 한도에 포함돼, 작게 잡으면 본문이 비어서 온다.
+MAX_OUTPUT_TOKENS = 8192
+
+
 @dataclass(frozen=True)
 class ModelInfo:
     provider: str  # 'anthropic' | 'openai' | 'google'
@@ -20,15 +25,15 @@ class ModelInfo:
 # 가격은 2026 시점 공개 가격 기준 — Anthropic / OpenAI / Google 공식 페이지 참조 후 갱신.
 MODELS: dict[str, ModelInfo] = {
     # Anthropic Claude
-    "claude-opus-4-7": ModelInfo("anthropic", 15.0, 75.0),
+    "claude-opus-4-7": ModelInfo("anthropic", 5.0, 25.0),
     "claude-sonnet-4-6": ModelInfo("anthropic", 3.0, 15.0),
-    "claude-haiku-4-5": ModelInfo("anthropic", 0.80, 4.0),
+    "claude-haiku-4-5": ModelInfo("anthropic", 1.0, 5.0),
     # OpenAI
     "gpt-4o": ModelInfo("openai", 2.50, 10.0),
     "gpt-4o-mini": ModelInfo("openai", 0.15, 0.60),
     # Google Gemini
     "gemini-2.5-pro": ModelInfo("google", 1.25, 10.0),
-    "gemini-2.5-flash": ModelInfo("google", 0.15, 0.60),
+    "gemini-2.5-flash": ModelInfo("google", 0.30, 2.50),
 }
 
 # 텍스트-only 분석(공모전 테마 추출 등)에 권장되는 저렴한 모델 — provider별

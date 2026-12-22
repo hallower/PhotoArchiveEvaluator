@@ -12,11 +12,10 @@ from __future__ import annotations
 import logging
 
 from ..base import AdvancedReviewModel, ReviewResult
-from .registry import get_price
+from .registry import MAX_OUTPUT_TOKENS, get_price
+from .text import gemini_output_tokens, gemini_truncated
 
 log = logging.getLogger(__name__)
-
-DEFAULT_MAX_OUTPUT = 1024
 
 
 class GeminiVisionReview(AdvancedReviewModel):
@@ -31,7 +30,7 @@ class GeminiVisionReview(AdvancedReviewModel):
     def review(self, image: bytes, prompt: str) -> ReviewResult:
         from google.genai import types
 
-        config = types.GenerateContentConfig(max_output_tokens=DEFAULT_MAX_OUTPUT)
+        config = types.GenerateContentConfig(max_output_tokens=MAX_OUTPUT_TOKENS)
         response = self._client.models.generate_content(
             model=self._model,
             contents=[
@@ -43,7 +42,7 @@ class GeminiVisionReview(AdvancedReviewModel):
         text = response.text or ""
         usage = response.usage_metadata
         in_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
-        out_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
+        out_tokens = gemini_output_tokens(usage)
         in_p, out_p = get_price(self._model)
         cost = (in_tokens * in_p + out_tokens * out_p) / 1_000_000
         return ReviewResult(
@@ -52,18 +51,5 @@ class GeminiVisionReview(AdvancedReviewModel):
             cost_usd=cost,
             tokens_in=in_tokens,
             tokens_out=out_tokens,
+            truncated=gemini_truncated(response),
         )
-
-    def estimate_cost(
-        self,
-        image_width: int,
-        image_height: int,
-        max_output_tokens: int = DEFAULT_MAX_OUTPUT,
-    ) -> float:
-        # Gemini는 이미지를 768px 단위 tile로 ~258 토큰씩 카운트.
-        tiles_w = max(1, image_width // 768) + 1
-        tiles_h = max(1, image_height // 768) + 1
-        image_tokens = tiles_w * tiles_h * 258
-        in_tokens = image_tokens + 100
-        in_p, out_p = get_price(self._model)
-        return (in_tokens * in_p + max_output_tokens * out_p) / 1_000_000

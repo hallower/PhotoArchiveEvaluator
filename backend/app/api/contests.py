@@ -37,6 +37,7 @@ from ..settings_store import (
 )
 from ..storage.db import get_session
 from ..storage.models import Contest, Photo, Portfolio, PortfolioItem
+from .advanced import record_text_cost
 
 log = logging.getLogger(__name__)
 
@@ -237,24 +238,30 @@ def analyze(body: _AnalyzeIn, session: Session = Depends(get_session)) -> dict:
     )
 
     try:
-        text, tokens_in, tokens_out = call_text_llm(provider, model, api_key, prompt)
+        result = call_text_llm(provider, model, api_key, prompt)
     except Exception as exc:  # noqa: BLE001
         log.exception("contest analyze failed")
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY, f"AI call failed: {exc}"
         ) from exc
 
+    record_text_cost(session, f"{provider}:{model}", model, result)
+
     themes: list[str] = []
-    for line in text.splitlines():
+    for line in result.text.splitlines():
         s = line.strip().lstrip("-*•·").strip()
         if 2 <= len(s.split()) <= 12 and len(s) <= 200:
             themes.append(s)
     themes = themes[:12]
+    if not themes:
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, "AI 응답에서 주제를 찾지 못했습니다. 다시 시도해 주세요."
+        )
     return {
         "themes": themes,
         "model": f"{provider}:{model}",
-        "tokens_in": tokens_in,
-        "tokens_out": tokens_out,
+        "tokens_in": result.tokens_in,
+        "tokens_out": result.tokens_out,
     }
 
 

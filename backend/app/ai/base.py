@@ -42,6 +42,8 @@ class ReviewResult:
     cost_usd: float | None = None
     tokens_in: int | None = None
     tokens_out: int | None = None
+    truncated: bool = False
+    """출력 한도에 걸려 응답이 중간에 끝났는지."""
 
 
 @dataclass(frozen=True)
@@ -88,7 +90,3 @@ class AdvancedReviewModel(Protocol):
     model_id: str
 
     def review(self, image: bytes, prompt: str) -> ReviewResult: ...
-
-    def estimate_cost(
-        self, image_width: int, image_height: int, max_output_tokens: int
-    ) -> float: ...

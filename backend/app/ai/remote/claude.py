@@ -5,10 +5,6 @@
 - claude-sonnet-4-6 (기본 — 균형)
 - claude-haiku-4-5  (저렴·빠름)
 
-비용 추정
-- 이미지 token ≈ (width × height) / 750  (Anthropic 공식 근사)
-- 입력 = 이미지 + prompt(작음)
-- 출력 = max_tokens (상한)
 """
 
 from __future__ import annotations
@@ -17,11 +13,9 @@ import base64
 import logging
 
 from ..base import AdvancedReviewModel, ReviewResult
-from .registry import get_price
+from .registry import MAX_OUTPUT_TOKENS, get_price
 
 log = logging.getLogger(__name__)
-
-DEFAULT_MAX_OUTPUT = 1024
 
 
 class ClaudeVisionReview(AdvancedReviewModel):
@@ -36,7 +30,7 @@ class ClaudeVisionReview(AdvancedReviewModel):
         b64 = base64.b64encode(image).decode("ascii")
         msg = self._client.messages.create(
             model=self._model,
-            max_tokens=DEFAULT_MAX_OUTPUT,
+            max_tokens=MAX_OUTPUT_TOKENS,
             messages=[
                 {
                     "role": "user",
@@ -63,18 +57,8 @@ class ClaudeVisionReview(AdvancedReviewModel):
             cost_usd=cost,
             tokens_in=int(usage.input_tokens),
             tokens_out=int(usage.output_tokens),
+            truncated=msg.stop_reason == "max_tokens",
         )
-
-    def estimate_cost(
-        self,
-        image_width: int,
-        image_height: int,
-        max_output_tokens: int = DEFAULT_MAX_OUTPUT,
-    ) -> float:
-        # 이미지 토큰 근사 + prompt 100t 가정
-        image_tokens = max(1, (image_width * image_height) // 750)
-        in_tokens = image_tokens + 100
-        return self._calc_cost(in_tokens, max_output_tokens)
 
     def _calc_cost(self, tokens_in: int, tokens_out: int) -> float:
         in_p, out_p = get_price(self._model)
