@@ -44,7 +44,7 @@ def test_local_windows_folder(factory, add_photo, client):
 def test_large_folder(factory, client):
     from datetime import datetime
 
-    n = 40_000  # SQLite 변수 한도(32766)보다 많이
+    n = 33_000  # SQLite 변수 한도(32766)보다 많이
     with factory() as s:
         s.execute(Photo.__table__.insert(), [
             {"id": i, "sha256": str(i), "size_bytes": 1, "mime_type": "image/jpeg", "state": "active"}

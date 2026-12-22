@@ -275,6 +275,8 @@ def scan_saved(session: Session = Depends(get_session)) -> dict:
     from ..scanner.dispatch import scan_saved_paths
 
     result = scan_saved_paths(SessionLocal)
+    if result["already_running"]:
+        raise HTTPException(status.HTTP_409_CONFLICT, "전체 재스캔이 이미 진행 중입니다")
     if not result["local_paths"] and not result["dsm_paths"]:
         raise HTTPException(
             status.HTTP_409_CONFLICT,

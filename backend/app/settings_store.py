@@ -23,6 +23,7 @@ EXTERNAL_DEFAULT_MODEL = "external.default_model"
 LIBRARY_MIN_SCORE = "library.min_score"
 SCAN_LOCAL_PATHS = "scan.local.paths"  # JSON list[str]
 SCAN_DSM_PATHS = "scan.dsm.paths"  # JSON list[str]
+LAST_FULL_RESCAN = "scan.last_full_rescan_at"  # ISO 시각 — 전체 재스캔을 끝까지 마친 때
 
 DEFAULT_EVAL_PROMPT = (
     "a high-quality aesthetic photograph with strong composition, "

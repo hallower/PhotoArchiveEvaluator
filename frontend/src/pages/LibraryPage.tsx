@@ -353,6 +353,10 @@ export function LibraryPage({ onLogout }: { onLogout: () => void }) {
       if (j.state === "done" && !seenDoneJobs.current.has(j.id)) {
         seenDoneJobs.current.add(j.id);
         newlyFound += j.new_photos;
+        // 경로 복구 잡의 error는 위에서 따로 알린다
+        if (j.error && !(j.folders ?? "").includes('"relocate"')) {
+          pushToast(`⚠️ 스캔은 끝났지만 ${j.error}`, "scan");
+        }
       }
     }
     if (newlyFound > 0) {

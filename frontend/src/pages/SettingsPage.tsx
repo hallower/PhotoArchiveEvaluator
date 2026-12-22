@@ -81,9 +81,13 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
 
   const retryOne = async (id: number) => {
     setBusy(true);
+    setError(null);
     try {
       await api.scan.retryJob(id);
+      setInfo("다시 시도합니다.");
       setTimeout(loadFailed, 2000);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
@@ -94,6 +98,8 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
     try {
       await api.scan.deleteJob(id);
       void loadFailed();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
@@ -106,6 +112,8 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
       const r = await api.scan.bulkDeleteJobs("failed");
       setInfo(`${r.deleted}개 삭제됨`);
       void loadFailed();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
@@ -149,6 +157,8 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
         eval_prompt: s.eval_prompt,
         library_min_score: s.library_min_score,
         eval_max_workers: s.eval_max_workers,
+        scan_local_paths: s.scan_local_paths,
+        scan_dsm_paths: s.scan_dsm_paths,
         external_allow_send: s.external_allow_send,
         external_strip_exif: s.external_strip_exif,
         external_default_model: s.external_default_model,
@@ -297,6 +307,24 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
           <ScannedList items={scannedPaths.dsm} onDeleted={reloadScannedPaths} />
         </Section>
 
+        <Section title="자동 재스캔 폴더">
+          <p style={{ color: "var(--text-dim)", fontSize: 12, margin: "0 0 8px 0" }}>
+            하루에 한 번 하위 폴더까지 훑어 새로 생긴 폴더와 사진을 찾습니다. 직접 스캔한 폴더가
+            자동으로 추가됩니다. 한 줄에 하나씩 적고, 원하지 않는 줄은 지운 뒤 저장하세요. 위
+            목록의 폴더는 여기 없어도 항상 다시 확인합니다.
+          </p>
+          <PathListEditor
+            label="NAS"
+            paths={s.scan_dsm_paths}
+            onChange={(scan_dsm_paths) => update({ scan_dsm_paths })}
+          />
+          <PathListEditor
+            label="로컬"
+            paths={s.scan_local_paths}
+            onChange={(scan_local_paths) => update({ scan_local_paths })}
+          />
+        </Section>
+
         {excluded.length > 0 && (
           <Section title={`제외된 사진 (${excluded.reduce((n, f) => n + f.count, 0)})`}>
             <p style={{ color: "var(--text-dim)", fontSize: 12, margin: "0 0 8px 0" }}>
@@ -363,7 +391,7 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
                     {j.started_at ? new Date(j.started_at).toLocaleString("ko-KR") : "-"}
                   </span>
                   <span style={{ flex: 1, wordBreak: "break-all", color: "var(--danger)" }}>
-                    {j.error ?? ""}
+                    <span style={{ color: "var(--text)" }}>{jobFolders(j)}</span> {j.error ?? ""}
                   </span>
                   <button
                     className="ghost"
@@ -524,6 +552,42 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
         )}
       </div>
     </div>
+  );
+}
+
+// "[{kind, path}]" → "폴더, 폴더" (경로 복구 잡은 표시를 붙인다)
+function jobFolders(j: ScanJob): string {
+  try {
+    const items = JSON.parse(j.folders ?? "[]") as (string | { kind?: string; path: string })[];
+    return items
+      .map((it) =>
+        typeof it === "string" ? it : (it.kind === "relocate" ? "[경로 복구] " : "") + it.path,
+      )
+      .join(", ");
+  } catch {
+    return j.folders ?? "";
+  }
+}
+
+function PathListEditor({
+  label,
+  paths,
+  onChange,
+}: {
+  label: string;
+  paths: string[];
+  onChange: (paths: string[]) => void;
+}) {
+  return (
+    <label style={{ fontSize: 12, color: "var(--text-dim)" }}>
+      {label}
+      <textarea
+        value={paths.join("\n")}
+        onChange={(e) => onChange(e.target.value.split("\n"))}
+        rows={Math.min(6, Math.max(2, paths.length + 1))}
+        style={textareaStyle}
+      />
+    </label>
   );
 }
 

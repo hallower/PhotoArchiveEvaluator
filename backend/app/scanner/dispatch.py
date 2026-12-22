@@ -20,6 +20,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..nas.credentials import load_config, load_device_id, load_password
+from ..nas.session import is_unavailable
+from ..settings_store import (
+    LAST_FULL_RESCAN,
+    SCAN_DSM_PATHS,
+    SCAN_LOCAL_PATHS,
+    get_paths_list,
+    set_paths_list,
+    set_value,
+)
 from ..storage.models import PhotoPath
 from ._runner import mark_missing
 from .dsm import DSMScanner
@@ -66,6 +75,19 @@ def _guess_kind(path: str) -> str:
     return "dsm"
 
 
+def make_dsm_scanner(session_factory: Callable[[], Session]) -> DSMScanner | None:
+    """저장된 설정으로 스캐너를 만든다. NAS 설정이나 비밀번호가 없으면 None."""
+    with session_factory() as s:
+        config = load_config(s)
+    password = load_password(config.username) if config else None
+    if config is None or not password:
+        log.warning("DSM scan not possible — NAS not configured or password missing")
+        return None
+    return DSMScanner(
+        session_factory, config, password, device_id=load_device_id(config.username)
+    )
+
+
 def start_scan(
     session_factory: Callable[[], Session],
     item: dict,
@@ -85,20 +107,16 @@ def start_scan(
         ).start()
         return True
 
-    if kind == "dsm":
-        with session_factory() as s:
-            config = load_config(s)
-        if config is None:
-            log.warning("skip DSM scan — NAS not configured: %s", path)
+    if kind in ("dsm", "relocate"):
+        dsm = make_dsm_scanner(session_factory)
+        if dsm is None:
             return False
-        password = load_password(config.username)
-        if not password:
-            log.warning("skip DSM scan — password missing: %s", path)
-            return False
-        device_id = load_device_id(config.username)
-        scanner = DSMScanner(session_factory, config, password, device_id=device_id)
+        if kind == "relocate":
+            from .relocate import start_relocate
+
+            return start_relocate(session_factory, dsm, path) is not None
         threading.Thread(
-            target=scanner.scan, args=(path,), daemon=True, name=f"scan-dsm-{path}"
+            target=dsm.scan, args=(path,), daemon=True, name=f"scan-dsm-{path}"
         ).start()
         return True
 
@@ -132,17 +150,31 @@ def _topmost(paths: set[str], sep_chars: tuple[str, ...]) -> list[str]:
     return out
 
 
-def scan_saved_paths(session_factory: Callable[[], Session]) -> dict:
-    """DB에 등록된 모든 사진의 부모 폴더(top-most)를 재스캔. 비동기 — 스레드로 시작 후 즉시 반환.
+def remember_root(session: Session, key: str, path: str) -> None:
+    """사용자가 직접 스캔한 폴더를 기억한다. 자동 재스캔은 등록된 사진의 폴더만 훑으므로,
+    기억해 두지 않으면 그 폴더에 새로 생긴 하위 폴더를 영영 발견하지 못한다."""
+    roots = get_paths_list(session, key)
+    if path not in roots:
+        set_paths_list(session, key, [*roots, path])
 
-    /api/settings/scan-saved 엔드포인트와 동일한 로직을 함수로 추출 — CLI 런처
-    (start.bat --scan)와 lifespan 자동 트리거에서도 재사용한다.
+
+# 전체 재스캔은 한 번에 하나만.
+_saved_guard = threading.Lock()
+_saved_running = False
+
+
+def scan_saved_paths(session_factory: Callable[[], Session]) -> dict:
+    """등록된 모든 사진의 부모 폴더와 저장된 스캔 폴더(top-most)를 재스캔. 비동기 — 즉시 반환.
+
+    /api/settings/scan-saved, CLI 런처(start.bat --scan), 자동 재스캔이 함께 쓴다.
+    끝까지 마치면 완료 시각을 LAST_FULL_RESCAN에 남긴다 (scheduler.maybe_auto_rescan).
     """
+    global _saved_running
     with session_factory() as session:
         rows = session.execute(select(PhotoPath.nas_id, PhotoPath.path)).all()
+        local_set = {p for p in get_paths_list(session, SCAN_LOCAL_PATHS)}
+        dsm_set = {"/" + p.strip("/") for p in get_paths_list(session, SCAN_DSM_PATHS)}
 
-    local_set: set[str] = set()
-    dsm_set: set[str] = set()
     for nas_id, path in rows:
         parent = _parent_dir(nas_id, path)
         if not parent:
@@ -154,74 +186,84 @@ def scan_saved_paths(session_factory: Callable[[], Session]) -> dict:
 
     local_paths = _topmost(local_set, ("\\", "/"))
     dsm_paths = _topmost(dsm_set, ("/",))
-
-    started = {"local": 0, "dsm": 0}
-
-    for raw in local_paths:
-        p = Path(raw).resolve()
-        if not p.is_dir():
-            continue
-        scanner = LocalScanner(session_factory)
-        threading.Thread(
-            target=scanner.scan,
-            args=(p,),
-            daemon=True,
-            name="scan-local-saved",
-        ).start()
-        started["local"] += 1
-
-    if dsm_paths:
-        with session_factory() as session:
-            config = load_config(session)
-        password = load_password(config.username) if config else None
-        if config and password:
-            device_id = load_device_id(config.username)
-
-            def _run_dsm_chain(paths: list[str]) -> None:
-                # 단일 호출자(공유 DSMClient + host_lock)로 순차 진행 — NAS 부하 보호.
-                scanner = DSMScanner(session_factory, config, password, device_id=device_id)
-                # 모든 사진 경로의 부모 폴더를 훑으므로, 끝나면 사진 전체를 한 번에 판정할 수 있다.
-                batch_started = datetime.now(timezone.utc).replace(tzinfo=None)
-                failed_dirs: set[str] = set()
-                unread: set[str] = set()
-                for path in paths:
-                    report: dict = {}
-                    try:
-                        job_id = scanner.scan(path, report=report)
-                    except Exception:  # noqa: BLE001
-                        log.exception("dsm scan-saved failed for %s", path)
-                        job_id = -1
-                    if job_id < 0:
-                        # 실패했거나 다른 스캔이 돌고 있어 건너뜀 — 이 폴더의 사진은 판단하지 않는다.
-                        failed_dirs.add("/" + path.strip("/"))
-                    failed_dirs.update(report.get("failed_dirs") or [])
-                    unread.update(report.get("unread") or ())
-                try:
-                    with session_factory() as s:
-                        gone = mark_missing(
-                            s, scanner.nas_id, paths, batch_started, failed_dirs, unread
-                        )
-                    log.info(
-                        "scan-saved finished: %d folders, %d unreadable — marked %d photos missing",
-                        len(paths), len(failed_dirs), gone,
-                    )
-                except Exception:  # noqa: BLE001
-                    log.exception("scan-saved missing sweep failed")
-
-            threading.Thread(
-                target=_run_dsm_chain,
-                args=(dsm_paths,),
-                daemon=True,
-                name="scan-dsm-saved",
-            ).start()
-            started["dsm"] = len(dsm_paths)
-
-    log.info(
-        "scan_saved_paths: local_paths=%d dsm_paths=%d started=%s",
-        len(local_paths), len(dsm_paths), started,
-    )
-    return {
+    result = {
         "local_paths": local_paths,
         "dsm_paths": dsm_paths,
-        "started": started,
+        "started": {"local": 0, "dsm": 0},
+        "already_running": False,
     }
+
+    local_dirs = [p for p in (Path(raw).resolve() for raw in local_paths) if p.is_dir()]
+    dsm_scanner = make_dsm_scanner(session_factory) if dsm_paths else None
+    if not local_dirs and dsm_scanner is None:
+        return result
+
+    with _saved_guard:
+        if _saved_running:
+            result["already_running"] = True
+            return result
+        _saved_running = True
+
+    def _run() -> None:
+        global _saved_running
+        try:
+            for p in local_dirs:
+                try:
+                    LocalScanner(session_factory).scan(p)
+                except Exception:  # noqa: BLE001
+                    log.exception("local scan-saved failed for %s", p)
+            # NAS를 쓸 수 없어 건너뛴 재스캔은 완료로 치지 않는다 — 다음 주기에 다시 시도.
+            if dsm_paths and (
+                dsm_scanner is None or not _scan_dsm_paths(session_factory, dsm_scanner, dsm_paths)
+            ):
+                return
+            with session_factory() as s:
+                set_value(s, LAST_FULL_RESCAN, datetime.now(timezone.utc).isoformat())
+        except Exception:  # noqa: BLE001
+            log.exception("scan-saved failed")
+        finally:
+            with _saved_guard:
+                _saved_running = False
+
+    threading.Thread(target=_run, daemon=True, name="scan-saved").start()
+    result["started"] = {
+        "local": len(local_dirs),
+        "dsm": len(dsm_paths) if dsm_scanner else 0,
+    }
+    log.info(
+        "scan_saved_paths: local_paths=%d dsm_paths=%d started=%s",
+        len(local_paths), len(dsm_paths), result["started"],
+    )
+    return result
+
+
+def _scan_dsm_paths(
+    session_factory: Callable[[], Session], scanner: DSMScanner, paths: list[str]
+) -> bool:
+    """폴더들을 순서대로 훑고(NAS 부하 보호) 사라진 사진을 한 번에 판정한다. 중단되면 False."""
+    batch_started = datetime.now(timezone.utc).replace(tzinfo=None)
+    failed_dirs: set[str] = set()
+    unread: set[str] = set()
+    for path in paths:
+        report: dict = {}
+        try:
+            job_id = scanner.scan(path, report=report)
+        except Exception as exc:  # noqa: BLE001
+            if is_unavailable(exc):
+                # 폴더가 수천 개일 수 있다 — 하나하나 실패시키지 않고 여기서 멈춘다.
+                log.warning("scan-saved stopped at %s: NAS unavailable", path)
+                return False
+            log.exception("dsm scan-saved failed for %s", path)
+            job_id = -1
+        if job_id < 0:
+            # 실패했거나 다른 스캔이 돌고 있어 건너뜀 — 이 폴더의 사진은 판단하지 않는다.
+            failed_dirs.add("/" + path.strip("/"))
+        failed_dirs.update(report.get("failed_dirs") or [])
+        unread.update(report.get("unread") or ())
+    with session_factory() as s:
+        gone = mark_missing(s, scanner.nas_id, paths, batch_started, failed_dirs, unread)
+    log.info(
+        "scan-saved finished: %d folders, %d unreadable — marked %d photos missing",
+        len(paths), len(failed_dirs), gone,
+    )
+    return True

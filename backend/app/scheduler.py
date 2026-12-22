@@ -4,7 +4,7 @@
   1. state=failed인 스캔을 재시도 (in-memory cooldown으로 무한 루프 방지)
   2. 하루에 한 번, 저장된 폴더 전체를 자동 재스캔 — 새 파일 발견 목적
 
-재스캔은 마지막 완료 스캔으로부터 PAE_AUTO_RESCAN_HOURS(기본 24h)가 지났을 때만 실행한다.
+재스캔은 마지막 전체 재스캔으로부터 PAE_AUTO_RESCAN_HOURS(기본 24h)가 지났을 때만 실행한다.
 스캐너는 이미 알려진 파일을 skip하므로 재스캔이 다시 다운로드하지 않는다(디렉터리 walk 비용만).
 PAE_AUTO_RESCAN_HOURS=0 이면 주기 재스캔 비활성화.
 """
@@ -22,6 +22,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .scanner.dispatch import scan_saved_paths, start_scans_for_job
+from .settings_store import LAST_FULL_RESCAN, get
 from .storage.db import SessionLocal
 from .storage.models import ScanJob
 
@@ -35,7 +36,7 @@ AUTO_RESCAN_HOURS = int(os.environ.get("PAE_AUTO_RESCAN_HOURS", "24"))  # 0이�
 
 _thread: threading.Thread | None = None
 _stop = threading.Event()
-_last_retry_at: dict[int, float] = {}  # job_id → unix ts
+_last_retry_at: dict[str, float] = {}  # folders → unix ts
 
 
 def start(interval_seconds: int = DEFAULT_INTERVAL_SECONDS) -> None:
@@ -115,8 +116,9 @@ def maybe_auto_rescan(session_factory: Callable[[], Session]) -> bool:
     조건 (모두 충족해야 실행):
       1. PAE_AUTO_RESCAN_HOURS > 0
       2. 진행 중인 스캔(pending/running)이 없음 — 중복 방지
-      3. 마지막 완료(done) 스캔으로부터 AUTO_RESCAN_HOURS 이상 경과
-         (한 번도 스캔한 적 없으면 바로 실행 — scan_saved_paths가 빈 DB에선 no-op)
+      3. 마지막 **전체** 재스캔이 끝난 뒤 AUTO_RESCAN_HOURS 이상 경과. 폴더 하나만 스캔하거나
+         NAS가 꺼져 중단된 것은 치지 않는다 — 그러면 전체 재스캔이 계속 미뤄진다.
+         (한 번도 한 적 없으면 바로 실행 — scan_saved_paths가 빈 DB에선 no-op)
     """
     if AUTO_RESCAN_HOURS <= 0:
         return False
@@ -129,20 +131,17 @@ def maybe_auto_rescan(session_factory: Callable[[], Session]) -> bool:
         ).scalar_one()
         if active:
             return False
-        last_done = s.execute(
-            select(ScanJob.finished_at)
-            .where(ScanJob.state == "done", ScanJob.finished_at.is_not(None))
-            .order_by(ScanJob.finished_at.desc())
-            .limit(1)
-        ).scalar_one_or_none()
+        raw = get(s, LAST_FULL_RESCAN)
 
+    try:
+        last_done = datetime.fromisoformat(raw) if raw else None
+    except ValueError:
+        last_done = None
     if last_done is not None:
-        if last_done.tzinfo is None:
-            last_done = last_done.replace(tzinfo=timezone.utc)
         elapsed_h = (datetime.now(timezone.utc) - last_done).total_seconds() / 3600
         if elapsed_h < AUTO_RESCAN_HOURS:
             return False
 
     log.info("auto-rescan: triggering scan_saved_paths (last_done=%s)", last_done)
-    scan_saved_paths(session_factory)
-    return True
+    result = scan_saved_paths(session_factory)
+    return bool(result["started"]["local"] or result["started"]["dsm"])

@@ -1,6 +1,5 @@
-"""스캔 API.
+"""스캔 API (로컬 폴더 / NAS).
 
-Phase 1: 로컬 폴더만. DSM은 추후 별도 엔드포인트로 추가.
 스캔은 별도 데몬 스레드에서 진행. 진행 상태는 GET /api/scan/jobs/{id}로 조회.
 """
 
@@ -17,10 +16,11 @@ from sqlalchemy import select
 
 from ..auth.dependencies import require_auth
 from ..nas.credentials import load_config, load_device_id, load_password
-from ..scanner.dispatch import start_scans_for_job
+from ..scanner.dispatch import remember_root, start_scans_for_job
 from ..scanner.relocate import start_relocate
 from ..scanner.dsm import DSMScanner
 from ..scanner.local import LocalScanner
+from ..settings_store import SCAN_DSM_PATHS, SCAN_LOCAL_PATHS
 from ..storage.db import SessionLocal, get_session
 from ..storage.models import PhotoPath, ScanJob
 
@@ -40,11 +40,12 @@ class _DSMScanRequest(BaseModel):
 
 
 @router.post("/local", status_code=status.HTTP_202_ACCEPTED)
-def scan_local(req: _LocalScanRequest) -> dict:
+def scan_local(req: _LocalScanRequest, session: Session = Depends(get_session)) -> dict:
     p = Path(req.folder).resolve()
     if not p.exists() or not p.is_dir():
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "folder not found or not a directory")
 
+    remember_root(session, SCAN_LOCAL_PATHS, str(p))
     scanner = LocalScanner(SessionLocal)
     thread = threading.Thread(target=scanner.scan, args=(p,), daemon=True, name="scan-local")
     thread.start()
@@ -60,16 +61,20 @@ def scan_dsm(req: _DSMScanRequest, session: Session = Depends(get_session)) -> d
     if not password:
         raise HTTPException(status.HTTP_409_CONFLICT, "NAS password missing")
     device_id = load_device_id(config.username)
+    folder = "/" + req.folder.strip().strip("/")
+    if folder == "/":
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "empty folder path")
+    remember_root(session, SCAN_DSM_PATHS, folder)
 
     scanner = DSMScanner(SessionLocal, config, password, device_id=device_id)
     thread = threading.Thread(
         target=scanner.scan,
-        args=(req.folder,),
+        args=(folder,),
         daemon=True,
         name="scan-dsm",
     )
     thread.start()
-    return {"folder": req.folder, "queued": True, "nas_id": scanner.nas_id}
+    return {"folder": folder, "queued": True, "nas_id": scanner.nas_id}
 
 
 @router.get("/jobs/{job_id}")
@@ -96,6 +101,11 @@ def retry_scan_job(job_id: int, session: Session = Depends(get_session)) -> dict
     if not job:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "scan job not found")
     started = start_scans_for_job(SessionLocal, job.folders)
+    if not started:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "스캔을 시작하지 못했습니다 — NAS 설정과 폴더를 확인하거나, 진행 중인 스캔이 끝난 뒤 다시 시도하세요",
+        )
     return {"queued": True, "started": started}
 
 
@@ -204,6 +214,7 @@ def list_scan_jobs(
             "changed": row.changed,
             "skipped": row.skipped,
             "error": row.error,
+            "folders": row.folders,
         })
     return out
 
