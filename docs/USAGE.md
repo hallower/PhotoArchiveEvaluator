@@ -1,8 +1,6 @@
-# 사용 가이드 (Phase 1)
+# 사용 가이드
 
-현재 시점에서 실행 가능한 모든 경로를 정리한다. 백엔드 + 프론트엔드가 한 프로세스에서 같이 돌고, 로컬 디스크 폴더의 JPG를 식별·평가·열람할 수 있다.
-
-DSM (NAS) 클라이언트는 아직 미구현이라 NAS 사진은 SMB로 마운트한 폴더 경로를 로컬 스캔으로 입력해야 한다. 정식 DSM 어댑터는 다음 단계.
+백엔드와 프론트엔드가 한 프로세스에서 같이 돈다. 로컬 폴더와 Synology NAS(DSM FileStation)의 JPG를 찾아 평가하고, 브라우저에서 열람한다. 원본 파일은 수정하거나 지우지 않는다.
 
 ---
 
@@ -20,14 +18,9 @@ python -m venv .venv
 
 > Python 3.14 + RTX 40 시리즈 검증 조합. 다른 Python/GPU는 [backend/README.md](https://github.com/hallower/PhotoArchiveEvaluator/blob/main/backend/README.md) 참고.
 
-### 2. DB 초기화
+### 2. DB
 
-```powershell
-cd backend
-.\.venv\Scripts\python.exe -m alembic upgrade head
-```
-
-`backend/data/photo_archive.sqlite`이 생성된다. 이미 있으면 스킵.
+따로 할 일이 없다. `start.bat` / `start.sh`가 실행할 때마다 DB를 만들거나 최신 구조로 올린다. uvicorn을 직접 실행한다면 먼저 `backend`에서 `python -m alembic upgrade head`를 실행한다. DB가 구버전이면 서버가 시작하지 않고 이 명령을 안내한다.
 
 ### 3. 프론트엔드 빌드
 
@@ -43,16 +36,25 @@ npm run build
 
 ## 일상 사용
 
-### A. 본 운영 모드 (단일 프로세스)
+### A. 실행
 
 ```powershell
-cd backend
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8770
+.\start.bat              # 프론트 빌드 → DB 갱신 → NAS 로그인 점검 → 서버
+.\start.bat --no-build   # 프론트 빌드 생략
+.\start.bat --help       # 전체 옵션
 ```
 
-브라우저에서 http://127.0.0.1:8770 접속.
-- 최초 1회: 비밀번호 8자 이상 설정
-- 이후: 로그인 → 라이브러리 화면
+브라우저에서 http://localhost:8770 접속.
+- 최초 1회: 비밀번호 8자 이상 설정 (이 PC에서만 가능)
+- 이후: 로그인 → 라이브러리 화면. 같은 네트워크의 다른 기기에서도 접속할 수 있다.
+
+환경 변수는 `backend/.env`에 적어도 된다. 단 `PAE_HOST`와 `PAE_PORT`는 실행 스크립트가 읽으므로 셸에서 지정한다.
+
+| 변수 | 기본값 | 내용 |
+|---|---|---|
+| `PAE_HOST`, `PAE_PORT` | `0.0.0.0`, `8770` | 바인드 주소·포트 |
+| `PAE_AUTO_RESCAN_HOURS` | `24` | 전체 재스캔 간격(시간). 0이면 끔 |
+| `PAE_API_DOCS` | `0` | `1`이면 `/docs`를 연다. 로그인 없이 보이므로 개발할 때만 |
 
 ### B. 프론트 개발 모드 (HMR)
 
@@ -120,10 +122,27 @@ cd backend
 
 ## 화면 사용
 
-- **최소 점수 필터**: 기본 4점 이상. 4점 이상 = 공모전급, 5점 = 포트폴리오급(현재 정규화 기준, [POC_REPORT](POC_REPORT) 참조)
-- **정렬**: 촬영일/점수/등록순
-- **카드 클릭**: 800px 썸네일 + EXIF / 점수 / 경로 보기. ESC/배경클릭으로 닫기
-- **로그아웃**: 세션 종료. 다시 들어오려면 로그인
+- **최소 점수**: 0–100점. 기본은 80점 이상 ([POC_REPORT](POC_REPORT) 참조)
+- **시맨틱 검색**: 한국어나 영어 문장으로 검색. 카드에는 점수 대신 검색어와의 유사도가 표시된다
+- **유사 사진 묶기**: 비슷한 장면을 한 카드로 묶는다. 슬라이더로 느슨하게 조절
+- **카드 클릭**: 큰 사진, EXIF, 점수, 경로. 사용자 점수를 매기면 AI 점수 대신 쓴다
+- **미평가 N장 / 다시 평가**: NAS나 GPU 문제로 평가되지 않은 사진을 다시 대기열에 넣는다
+
+### 삭제와 제외
+
+사진이나 폴더를 삭제하면 라이브러리 기록만 지우고 원본은 그대로 둔다. 다시 스캔해도 등록되지 않는다. 설정의 **제외된 사진**에서 되돌리면 다시 스캔해 새로 평가한다.
+
+### 자동 재스캔
+
+하루에 한 번 등록된 폴더와 설정의 **자동 재스캔 폴더**를 훑는다. 새 사진은 등록하고, 사라진 사진은 목록에서 숨긴다. NAS가 꺼져 있으면 멈췄다가 다음에 다시 시도한다.
+
+NAS의 IP나 계정이 바뀌면 `nas_login`으로 새 주소를 저장하고 서버를 다시 시작한다. 다음 스캔에서 같은 NAS인지 확인하고 기존 사진 경로를 이어받으므로 원본을 다시 내려받지 않는다.
+
+### 백업
+
+설정의 **DB 백업**에서 바로 실행하거나 자동 간격(매일·매주·30일)을 고른다. 기본은 꺼져 있다. NAS 계정의 홈 폴더 `/home/.photoarchive/backups`에 저장하고, NAS를 쓸 수 없으면 `backend/data/backups`에 저장한다. 위치마다 최근 5개만 남긴다.
+
+복원하려면 서버를 끄고 백업 파일을 `backend/data/photo_archive.sqlite`로 바꿔 넣는다. 같은 폴더에 `photo_archive.sqlite-wal`과 `-shm`이 남아 있으면 함께 치운다.
 
 ---
 
@@ -133,7 +152,8 @@ cd backend
 |---|---|
 | `backend/data/photo_archive.sqlite` | 메인 DB |
 | `backend/data/thumbs/` | 썸네일 캐시 (LRU 미적용, 무제한 누적) |
-| `backend/data/logs/app.log` | 백엔드 로그 |
+| `backend/data/logs/app.log` | 백엔드 로그 (20MB씩 최근 5개까지 보관) |
+| `backend/data/backups/` | NAS에 올리지 못한 DB 백업 |
 | `backend/data/session.key` | 세션 서명 키 (재시작해도 세션 유지) |
 
 전부 `.gitignore` 처리. 다른 PC로 옮길 땐 `data/` 폴더만 같이 복사.
@@ -153,24 +173,16 @@ PowerShell ExecutionPolicy 때문. 본 가이드는 venv 활성화 없이 `.venv
 프론트 dev 모드를 쓸 거면 `frontend/vite.config.ts`의 proxy target도 같이 바꿔야 한다.
 
 ### 비밀번호를 잊어버림
+비밀번호를 알고 있다면 설정의 **로그인 비밀번호**에서 바꾼다. 잊었다면:
 ```powershell
 cd backend
 .\.venv\Scripts\python.exe -c "import sqlite3; c=sqlite3.connect('data/photo_archive.sqlite'); c.execute(\"DELETE FROM settings WHERE key='auth.password_hash'\"); c.commit()"
 ```
 이후 다시 접속하면 setup 화면으로 돌아간다.
 
-### 모델이 점수를 못 매김 / 4점 이상이 너무 적음
+### 높은 점수가 너무 적음
 [POC_REPORT](POC_REPORT)에 캘리브레이션 결정과 정규화 공식 설명. 사용자 라이브러리 분포에 맞춰 조정 가능.
 
 ---
-
-## 현재 미구현 (예정)
-
-- DSM FileStation 클라이언트 (NAS 직접 접속) — 현재는 SMB 마운트 후 로컬 경로로 우회
-- pHash (이름변경/리사이즈 추적)
-- CLIP 임베딩 / 시맨틱 검색
-- 공모전 카테고리 분류
-- 고급 평가(외부 API)
-- 자동 일정·백업
 
 전체 로드맵은 [MVP](MVP)에서 단계별로 정리.

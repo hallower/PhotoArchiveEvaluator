@@ -3,7 +3,7 @@
 이미지/텍스트를 768d 정규화 벡터로 사상한다(ViT-L/14). RTX 4050 6GB에서
 AestheticV25와 동시 적재 가능 (대략 합산 ~3GB VRAM 상수).
 
-prompt → 1-5 정규화 공식은 evaluator/worker.py의 _prompt_score 참조.
+cosine → 0–100 점수 공식은 ai/embedding_models.py 참조.
 """
 
 from __future__ import annotations

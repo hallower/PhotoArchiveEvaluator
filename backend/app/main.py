@@ -1,8 +1,5 @@
-"""FastAPI 엔트리포인트.
-
-Phase 1 골격: /healthz + 인증.
-스캐너·평가 워커·라이브러리 API는 후속 PR에서 점진 추가.
-"""
+"""FastAPI 엔트리포인트: 라우터 등록, 시작·종료 처리(스키마 확인, 끊긴 작업 복구,
+평가 루프·스케줄러), 빌드된 프론트엔드 서빙."""
 
 from __future__ import annotations
 

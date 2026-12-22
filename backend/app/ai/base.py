@@ -13,7 +13,7 @@ from typing import Protocol, runtime_checkable
 @dataclass(frozen=True)
 class ScoreResult:
     score: float
-    """정규화 점수. 1.0 - 5.0"""
+    """정규화 점수. 0 - 100"""
 
     raw_score: float
     """모델 원본 출력 (모델별 스케일이 다를 수 있음)"""

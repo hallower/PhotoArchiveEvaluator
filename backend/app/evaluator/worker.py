@@ -253,7 +253,7 @@ class EvaluatorWorker:
         # 저장 단계도 실패할 수 있다(DB 잠김 타임아웃, 재임베딩과 같은 사진을 동시에 처리해
         # 임베딩 유니크 충돌 등). 예외를 그대로 올리면 잡이 서버 재시작 때까지 in_progress로 남는다.
         try:
-            # 1) 미학 점수 + 캡션 (AestheticV25 + Florence-2)
+            # 1) 미학 점수 + 캡션 (AestheticV25 + BLIP)
             session.add(
                 Evaluation(
                     photo_id=photo_id,
@@ -266,9 +266,9 @@ class EvaluatorWorker:
                     caption_lang=caption_result.lang,
                 )
             )
-            # 2) CLIP image embedding (upsert)
+            # 2) image embedding (upsert)
             _upsert_embedding(session, photo_id, image_emb)
-            # 3) prompt 점수 (CLIP cosine)
+            # 3) prompt 점수 (cosine)
             session.add(
                 Evaluation(
                     photo_id=photo_id,
@@ -279,7 +279,7 @@ class EvaluatorWorker:
                     raw_response=json.dumps({"prompt": prompt_text}, ensure_ascii=False),
                 )
             )
-            # 4) documentary 점수 (CLIP cosine, 같은 image embedding 재사용)
+            # 4) documentary 점수 (같은 image embedding 재사용)
             session.add(
                 Evaluation(
                     photo_id=photo_id,
