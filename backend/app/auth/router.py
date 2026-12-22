@@ -4,7 +4,8 @@
   1) 최초 부팅: GET /api/auth/status → setup_required = true
   2) POST /api/auth/setup { password } → 204 + 세션 쿠키 발급
   3) 이후: POST /api/auth/login { password } / POST /api/auth/logout
-  4) 보호 라우트: dependencies.py의 require_auth 사용
+  4) POST /api/auth/change-password { current, new } → 다른 기기의 로그인은 모두 끊긴다
+  5) 보호 라우트: dependencies.py의 require_auth 사용
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..storage.db import get_session
-from .dependencies import is_authenticated
+from .dependencies import is_authenticated, require_auth
 from .password import hash_password, verify_password
 from .store import (
     current_session_gen,
@@ -34,13 +35,15 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 # 로그인 실패 제한 — 같은 네트워크(LAN)의 누구나 비밀번호를 무한히 대입할 수 없게.
 # IP별로 _FAIL_WINDOW 안에 _FAIL_LIMIT번 틀리면 그 IP는 창이 지날 때까지 429.
-# 여러 IP로 나눠 시도하는 경우를 막는 전체 한도도 둔다.
+# 여러 IP로 나눠 시도하는 경우를 막는 전체 한도도 둔다. 단 이 PC와 전에 로그인에 성공한 IP에는
+# 적용하지 않는다 — 다른 기기가 계속 틀리는 것만으로 주인까지 로그인하지 못하게 되기 때문.
 _FAIL_WINDOW = 15 * 60
 _FAIL_LIMIT = 5
 _FAIL_LIMIT_ALL = 30
 _fails: dict[str, list[float]] = {}
 _fails_lock = threading.Lock()
 _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+_known_ips: set[str] = set()
 
 
 def _client_ip(request: Request) -> str:
@@ -52,7 +55,10 @@ def _check_login_rate(ip: str) -> None:
     with _fails_lock:
         for key in (ip, "*"):
             _fails[key] = [t for t in _fails.get(key, []) if now - t < _FAIL_WINDOW]
-        for key, limit in ((ip, _FAIL_LIMIT), ("*", _FAIL_LIMIT_ALL)):
+        limits = [(ip, _FAIL_LIMIT)]
+        if ip not in _LOOPBACK and ip not in _known_ips:
+            limits.append(("*", _FAIL_LIMIT_ALL))
+        for key, limit in limits:
             hits = _fails[key]
             if len(hits) >= limit:
                 retry = int(_FAIL_WINDOW - (now - hits[0])) + 1
@@ -79,6 +85,11 @@ def _start_session(request: Request) -> None:
 
 class _PasswordIn(BaseModel):
     password: str = Field(min_length=8, max_length=128)
+
+
+class _ChangePasswordIn(BaseModel):
+    current: str
+    new: str = Field(min_length=8, max_length=128)
 
 
 class _LoginIn(BaseModel):
@@ -128,8 +139,31 @@ def login(
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid password")
     with _fails_lock:
         _fails.pop(ip, None)
+        _known_ips.add(ip)
     _start_session(request)
     return {"ok": True}
+
+
+@router.post(
+    "/change-password",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_auth)],
+)
+def change_password(
+    body: _ChangePasswordIn,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> None:
+    ip = _client_ip(request)
+    _check_login_rate(ip)
+    h = get_password_hash(session)
+    if h is None or not verify_password(body.current, h):
+        _record_login_failure(ip)
+        # 401은 화면이 세션 만료로 보고 로그인 화면으로 돌아간다.
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "현재 비밀번호가 맞지 않습니다")
+    set_password_hash(session, hash_password(body.new))
+    rotate_session_gen()
+    _start_session(request)
 
 
 @router.post("/logout")

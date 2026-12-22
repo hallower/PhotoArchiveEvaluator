@@ -489,6 +489,8 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
           </div>
         </Section>
 
+        <PasswordSection />
+
         <Section title="DB 백업">
           <p style={{ color: "var(--text-dim)", fontSize: 12, margin: "0 0 8px 0" }}>
             평가·점수·포트폴리오가 담긴 DB를 NAS 계정의 홈 폴더(
@@ -617,6 +619,72 @@ function PathListEditor({
         style={textareaStyle}
       />
     </label>
+  );
+}
+
+function PasswordSection() {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [again, setAgain] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ text: string; ok: boolean } | null>(null);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (next !== again) {
+      setMessage({ text: "새 비밀번호가 서로 다릅니다", ok: false });
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    try {
+      await api.auth.changePassword(current, next);
+      setCurrent("");
+      setNext("");
+      setAgain("");
+      setMessage({ text: "비밀번호를 바꿨습니다. 다른 기기는 다시 로그인해야 합니다.", ok: true });
+    } catch (err) {
+      setMessage({ text: err instanceof Error ? err.message : String(err), ok: false });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Section title="로그인 비밀번호">
+      <form onSubmit={submit} style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+        <input
+          type="password"
+          autoComplete="current-password"
+          placeholder="현재 비밀번호"
+          value={current}
+          onChange={(e) => setCurrent(e.target.value)}
+        />
+        <input
+          type="password"
+          autoComplete="new-password"
+          placeholder="새 비밀번호 (8자 이상)"
+          minLength={8}
+          value={next}
+          onChange={(e) => setNext(e.target.value)}
+        />
+        <input
+          type="password"
+          autoComplete="new-password"
+          placeholder="새 비밀번호 확인"
+          value={again}
+          onChange={(e) => setAgain(e.target.value)}
+        />
+        <button type="submit" disabled={busy || !current || next.length < 8}>
+          변경
+        </button>
+      </form>
+      {message && (
+        <span style={{ fontSize: 12, color: message.ok ? "var(--score-4)" : "var(--danger)" }}>
+          {message.text}
+        </span>
+      )}
+    </Section>
   );
 }
 

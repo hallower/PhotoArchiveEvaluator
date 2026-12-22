@@ -7,6 +7,7 @@ Phase 1 골격: /healthz + 인증.
 from __future__ import annotations
 
 import logging
+import logging.handlers
 import os
 import secrets
 from contextlib import asynccontextmanager
@@ -45,7 +46,9 @@ def _setup_logging() -> None:
     settings.log_dir.mkdir(parents=True, exist_ok=True)
     handlers: list[logging.Handler] = [
         logging.StreamHandler(),
-        logging.FileHandler(settings.log_dir / "app.log", encoding="utf-8"),
+        logging.handlers.RotatingFileHandler(
+            settings.log_dir / "app.log", maxBytes=20 * 1024 * 1024, backupCount=5, encoding="utf-8"
+        ),
     ]
     from .nas.dsm import RedactSidFilter
 
@@ -91,11 +94,14 @@ async def lifespan(app: FastAPI):
     if recovered:
         logger.info("recovered %d in_progress eval_jobs to pending", recovered)
     # 이전 프로세스에서 끊긴 스캔 잡 정리 — 화면이 진행 중으로 남거나 자동 재스캔이 막히지 않게.
+    from .scanner._runner import purge_finished_scans
     from .scanner.relocate import recover_interrupted
 
     interrupted = recover_interrupted(SessionLocal)
     if interrupted:
         logger.info("marked %d interrupted scan_jobs", interrupted)
+    if purged := purge_finished_scans(SessionLocal):
+        logger.info("removed %d old finished scan_jobs", purged)
     if n := recover_backups():
         logger.info("marked %d interrupted backups", n)
     # 미학 정규화 공식이 변경되었을 수 있으므로 raw_score → ai_score 재계산 (idempotent).
@@ -106,7 +112,7 @@ async def lifespan(app: FastAPI):
     except Exception as exc:  # noqa: BLE001
         logger.warning("aesthetic recalibration skipped: %s", exc)
     # PAE_AUTOSCAN=1 이면 시작 시 저장된 폴더를 자동 재스캔 (start.bat --scan에서 사용).
-    if os.environ.get("PAE_AUTOSCAN", "").lower() in ("1", "true", "yes"):
+    if settings.autoscan:
         try:
             from .scanner.dispatch import scan_saved_paths
 
@@ -137,6 +143,10 @@ app = FastAPI(
     title="Photo Archive Evaluator",
     version="0.1.0",
     lifespan=lifespan,
+    # 로그인 없이 API 전체 구조가 보이므로 기본은 닫는다.
+    docs_url="/docs" if settings.api_docs else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if settings.api_docs else None,
 )
 
 app.add_middleware(

@@ -244,6 +244,8 @@ export const api = {
     setup: (password: string) => request<void>("POST", "/api/auth/setup", { password }),
     login: (password: string) => request<{ ok: true }>("POST", "/api/auth/login", { password }),
     logout: () => request<{ ok: true }>("POST", "/api/auth/logout"),
+    changePassword: (current: string, next: string) =>
+      request<void>("POST", "/api/auth/change-password", { current, new: next }),
   },
   photos: {
     list: (params: {

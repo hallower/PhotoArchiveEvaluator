@@ -13,7 +13,6 @@ PAE_AUTO_RESCAN_HOURS=0 이면 주기 재스캔 비활성화.
 from __future__ import annotations
 
 import logging
-import os
 import threading
 import time
 from collections.abc import Callable
@@ -22,6 +21,7 @@ from datetime import datetime, timezone
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from .config import settings
 from .scanner.dispatch import scan_saved_paths, start_scans_for_job
 from .settings_store import LAST_FULL_RESCAN, get
 from .storage.db import SessionLocal
@@ -31,9 +31,6 @@ log = logging.getLogger(__name__)
 
 DEFAULT_INTERVAL_SECONDS = 30 * 60  # 30분
 COOLDOWN_SECONDS = 30 * 60  # 같은 잡 재시도 쿨다운
-
-# 주기 재스캔 설정
-AUTO_RESCAN_HOURS = int(os.environ.get("PAE_AUTO_RESCAN_HOURS", "24"))  # 0이면 비활성
 
 _thread: threading.Thread | None = None
 _stop = threading.Event()
@@ -123,11 +120,11 @@ def maybe_auto_rescan(session_factory: Callable[[], Session]) -> bool:
     조건 (모두 충족해야 실행):
       1. PAE_AUTO_RESCAN_HOURS > 0
       2. 진행 중인 스캔(pending/running)이 없음 — 중복 방지
-      3. 마지막 **전체** 재스캔이 끝난 뒤 AUTO_RESCAN_HOURS 이상 경과. 폴더 하나만 스캔하거나
+      3. 마지막 **전체** 재스캔이 끝난 뒤 그 시간 이상 경과. 폴더 하나만 스캔하거나
          NAS가 꺼져 중단된 것은 치지 않는다 — 그러면 전체 재스캔이 계속 미뤄진다.
          (한 번도 한 적 없으면 바로 실행 — scan_saved_paths가 빈 DB에선 no-op)
     """
-    if AUTO_RESCAN_HOURS <= 0:
+    if settings.auto_rescan_hours <= 0:
         return False
 
     with session_factory() as s:
@@ -146,7 +143,7 @@ def maybe_auto_rescan(session_factory: Callable[[], Session]) -> bool:
         last_done = None
     if last_done is not None:
         elapsed_h = (datetime.now(timezone.utc) - last_done).total_seconds() / 3600
-        if elapsed_h < AUTO_RESCAN_HOURS:
+        if elapsed_h < settings.auto_rescan_hours:
             return False
 
     log.info("auto-rescan: triggering scan_saved_paths (last_done=%s)", last_done)

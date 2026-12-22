@@ -19,15 +19,22 @@ _BACKEND_DIR = Path(__file__).resolve().parents[1]
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="PAE_",
-        env_file=".env",
+        env_file=_BACKEND_DIR / ".env",
         env_file_encoding="utf-8",
         extra="ignore",
     )
 
     # 서버
-    host: str = "127.0.0.1"
-    port: int = 8765
+    # (바인드 주소·포트는 start.bat / start.sh가 PAE_HOST, PAE_PORT로 uvicorn에 넘긴다)
     log_level: str = "INFO"
+    api_docs: bool = False
+    """True면 /docs, /openapi.json을 연다. 로그인 없이 보이므로 개발할 때만."""
+
+    # 스캔
+    auto_rescan_hours: int = 24
+    """전체 재스캔 간격(시간). 0이면 끔."""
+    autoscan: bool = False
+    """서버를 켤 때 바로 전체 재스캔 (start.bat --scan)."""
 
     # 데이터 위치 (상대 경로는 backend/ 기준)
     data_dir: Path = _BACKEND_DIR / "data"
