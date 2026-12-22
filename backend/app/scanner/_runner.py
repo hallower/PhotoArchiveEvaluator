@@ -8,8 +8,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
@@ -51,6 +52,19 @@ def _clear_failed(session: Session, folders_payload: str) -> None:
     ).rowcount or 0
     if deleted:
         log.info("cleared %d prior failed scan_jobs for folders=%s", deleted, folders_payload)
+
+
+def purge_finished_scans(session_factory: Callable[[], Session], days: int = 30) -> int:
+    """오래전에 끝난 스캔 기록을 지운다. 전체 재스캔이 매일 폴더 수만큼 남겨 계속 쌓인다."""
+    with session_factory() as s:
+        n = s.execute(
+            ScanJob.__table__.delete().where(
+                ScanJob.state.in_(("done", "interrupted")),
+                ScanJob.finished_at < _utc_now() - timedelta(days=days),
+            )
+        ).rowcount or 0
+        s.commit()
+    return n
 
 
 def record_failed_scan(
@@ -160,7 +174,7 @@ def _mark_missing_after_walk(
 ) -> int:
     """walk가 끝까지 끝난 뒤, root 아래에서 더 이상 보이지 않는 사진을 'missing'으로 표시.
 
-    walker가 failed_dirs를 제공하지 않으면(로컬 등: 목록 실패를 알 수 없음) 아무것도 하지 않는다.
+    walker가 failed_dirs를 제공하지 않으면(목록 실패를 알 수 없음) 아무것도 하지 않는다.
     """
     failed_dirs = getattr(walker, "failed_dirs", None)
     if failed_dirs is None:
@@ -192,9 +206,10 @@ def mark_missing(
     dsm = nas_id.startswith("dsm:")
     norm = ["/" + r.strip("/") if dsm else r.rstrip("/\\") for r in roots]
     norm_set = set(norm)
-    prefixes = tuple(r.rstrip("/") + "/" for r in norm)
-    failed_set = {d.rstrip("/") for d in failed_dirs}
-    failed_prefixes = tuple(d + "/" for d in failed_set)
+    sep = "/" if dsm else os.sep
+    prefixes = tuple(r + sep for r in norm)
+    failed_set = {d.rstrip("/\\") for d in failed_dirs}
+    failed_prefixes = tuple(d + sep for d in failed_set)
 
     def in_scope(n: str, path: str) -> bool:
         return n == nas_id and (path in norm_set or path.startswith(prefixes))

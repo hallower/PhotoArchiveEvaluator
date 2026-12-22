@@ -16,6 +16,10 @@ from PIL import ExifTags, Image, UnidentifiedImageError
 
 log = logging.getLogger(__name__)
 
+# 열지 못하는 이미지. 1.8억 화소를 넘는 파노라마(DecompressionBombError)도 메타데이터 없이 등록한다
+# — 예외로 두면 등록되지 않아 스캔할 때마다 원본을 다시 내려받는다.
+_UNREADABLE = (UnidentifiedImageError, OSError, Image.DecompressionBombError)
+
 _EXIF_IFD_TAG = 0x8769
 _GPS_IFD_TAG = 0x8825
 
@@ -55,7 +59,7 @@ def parse_phash_bytes(data: bytes) -> str | None:
     try:
         with Image.open(_io.BytesIO(data)) as img:
             return str(imagehash.phash(img))  # 16-char hex (64 bits)
-    except (UnidentifiedImageError, OSError) as exc:
+    except _UNREADABLE as exc:
         log.warning("phash failed: %s", exc)
         return None
 
@@ -84,7 +88,7 @@ def _parse_image(source) -> ImageMeta:
             if gps_ifd:
                 meta.gps_lat = _gps_to_decimal(gps_ifd.get(2), gps_ifd.get(1))
                 meta.gps_lon = _gps_to_decimal(gps_ifd.get(4), gps_ifd.get(3))
-    except (UnidentifiedImageError, OSError) as exc:
+    except _UNREADABLE as exc:
         log.warning("EXIF read failed: %s", exc)
     return meta
 

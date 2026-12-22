@@ -7,6 +7,7 @@ DSM 어댑터(scanner/dsm.py)는 동일 흐름을 DSMWalker로 사용.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
@@ -27,21 +28,37 @@ class LocalWalker:
 
     def __init__(self, nas_id: str = "local") -> None:
         self.nas_id = nas_id
+        # 마지막 walk에서 읽지 못한 폴더·파일. run_scan이 사라진 사진을 판단할 때 제외한다.
+        self.failed_dirs: list[str] = []
 
     def walk(self, root: str) -> Iterator[FileEntry]:
-        for p in Path(root).rglob("*"):
-            try:
-                if not (p.is_file() and p.suffix.lower() in JPG_SUFFIXES):
+        self.failed_dirs = []
+
+        def on_error(exc: OSError) -> None:
+            log.warning("walk error: %s", exc)
+            self.failed_dirs.append(exc.filename or str(root))
+
+        found = False
+        for folder, _dirs, names in os.walk(str(root), onerror=on_error):
+            for name in names:
+                found = True
+                p = Path(folder) / name
+                if p.suffix.lower() not in JPG_SUFFIXES:
                     continue
-                st = p.stat()
-            except OSError as exc:
-                log.warning("walk error %s: %s", p, exc)
-                continue
-            yield FileEntry(
-                path=str(p),
-                size_bytes=st.st_size,
-                mtime=datetime.fromtimestamp(int(st.st_mtime), tz=timezone.utc),
-            )
+                try:
+                    st = p.stat()
+                except OSError as exc:
+                    log.warning("walk error %s: %s", p, exc)
+                    self.failed_dirs.append(str(p))
+                    continue
+                yield FileEntry(
+                    path=str(p),
+                    size_bytes=st.st_size,
+                    mtime=datetime.fromtimestamp(int(st.st_mtime), tz=timezone.utc),
+                )
+        if not found:
+            # 외장 디스크나 네트워크 드라이브가 빠지면 빈 폴더만 남기도 한다 — 삭제로 보지 않는다.
+            self.failed_dirs.append(str(root))
 
     def read(self, path: str) -> bytes:
         return Path(path).read_bytes()
